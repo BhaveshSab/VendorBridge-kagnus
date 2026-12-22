@@ -7,6 +7,12 @@
 **Browser:** headless Brave (Chromium) via the repository's existing `puppeteer-core`, desktop 1440×900
 
 **Result: 74/74 end-to-end checks passed, with no product defects found in the exercised Week 2 paths.**
+
+> **Note (2026-10-20):** this is the 19 October snapshot. The suite was re-run on
+> 20 October and now records **76 passed, 0 failed** — see
+> [`docs/verification/week2/results.json`](verification/week2/results.json).
+> The README quotes the newer 76-check figure.
+
 The managed Neon development database (`neondb`, reachable from this machine during verification) does **not**
 have the Week 2 migration applied; it was left untouched.
 

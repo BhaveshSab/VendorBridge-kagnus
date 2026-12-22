@@ -373,6 +373,7 @@ scripts/
 | `GET` | `/api/auth/me` | Signed in |
 | `POST` | `/api/auth/forgot-password` | Public |
 | `POST` | `/api/auth/reset-password` | Public (needs a valid token) |
+| `GET` | `/api/auth/capabilities` | Public (reports whether the dev reset link is enabled) |
 | `GET` | `/api/auth/dev-reset-link` | Development only (disabled in production) |
 | `GET` | `/api/dashboard` | Admin/Procurement/Manager: aggregate metrics; Vendor: own profile metrics only |
 | `GET` | `/api/rfqs` | Signed in (vendors: only published RFQs assigned to them; search, status, sort, pagination) |
@@ -458,6 +459,7 @@ development-only fixtures and must never be loaded into production.
 | `InvoiceItem` | `invoice_items` | Invoice line items copied from the purchase order |
 | `InvoiceEvent` | `invoice_events` | Timeline for generation and each email attempt |
 | `AuditLog` | `audit_logs` | Append-only activity trail: actor snapshot, action, record, summary, metadata, IP, user agent |
+| `Notification` | `notifications` | Per-user in-app notification: type, title, body, linked entity, read timestamp |
 
 `Vendor` has two relations to `User`: the vendor's own account (`user_id`) and the staff member
 who created the record (`created_by`), both `ON DELETE SET NULL`.
@@ -587,7 +589,73 @@ Front-end type-checking runs as part of `npm run build` (`tsc -b`).
 
 ---
 
-## 8. Screenshots
+## 8. Algorithms & system design
+
+What is actually implemented, and where to read it. Every claim below points at
+a file in this repository.
+
+### Concurrency and data integrity
+
+| Problem | Approach | Where |
+|---------|----------|-------|
+| Two requests decide the same approval at once | `SELECT ... FOR UPDATE` on the approval row inside the transaction (`lockRow`), then the status check, then the update. The loser sees `already approved/rejected` and gets `409` | `server/workflow.js` (`lockRow`), `server/routes/approvals.js` |
+| Two POs or invoices generated for one approval/PO | The approval row (or PO row) is locked first, then the existing document is looked up; a duplicate returns the existing document instead of creating a second. Unique columns `purchase_orders.quotation_id`, `purchase_orders.approval_request_id` and `invoices.purchase_order_id` back it up, and a `P2002` unique violation is translated into the same "already exists" answer | `server/routes/purchaseOrders.js`, `server/routes/invoices.js` |
+| Two quotations for one RFQ awaiting a decision | Partial unique index `approval_requests_one_active_per_rfq` (`WHERE status IN ('pending','approved')`) plus the row lock | `prisma/migrations/20261020120000_add_approval_po_invoice/` |
+| A vendor revising a quotation while it is under review | Revisions insert a new row and stamp the old one `superseded_at`; a partial unique index (`WHERE superseded_at IS NULL`) keeps exactly one live bid per vendor per RFQ, and the approval snapshot records the `revision` it reviewed | `prisma/migrations/20261020150000_append_only_quotation_revisions/`, `server/workflow.js` (`snapshotIssues`) |
+| Sequential document numbers under concurrency | `nextSequence(name, tx)` upserts and increments a `counters` row inside the same transaction, so `PO-0001` / `INV-0001` cannot repeat or skip | `server/db.js` (`nextSequence`), `server/workflow.js` (`documentNumber`) |
+| A tampered row copied into the next document | Every total is re-derived from the stored unit prices and RFQ quantities before approval, PO and invoice generation; a mismatch refuses with `409` | `server/workflow.js` (`quotationIssues`, `documentIssues`), `server/money.js` |
+| Pricing changed after review | The approval stores an immutable JSON snapshot of the reviewed terms; `snapshotIssues` compares it with the live quotation (revision, currency, totals, line prices) and blocks the PO if anything moved | `server/workflow.js` (`buildQuotationSnapshot`, `snapshotIssues`) |
+| Audit rows altered or deleted | Database triggers reject every `UPDATE` and `DELETE` on `audit_logs`; the actor's name/email/role are copied into the row so history survives account deletion | `prisma/migrations/20261021120000_add_audit_log/`, `server/audit.js` |
+| Late quotations | A `BEFORE INSERT` trigger compares the deadline against the database clock (`clock_timestamp()`), so a client clock cannot extend it | `prisma/migrations/20261020150000_append_only_quotation_revisions/` |
+
+The database also carries **8 triggers** (consistency checks on approval, PO and
+invoice rows; the quotation deadline guard; delete guards on quotations and
+quotation items; the two audit guards) and **24 CHECK constraints** (9 named
+plus 15 inline in the table definitions) — see `prisma/migrations/`.
+
+### Money
+
+| Rule | Where |
+|------|-------|
+| Fixed-point `DECIMAL`, rounded half-up to 2 decimals on the server | `server/money.js` (`roundMoney`) |
+| `lineTotal = round(unitPrice × quantity, 2)`, `subtotal = Σ lineTotal`, `tax = round(subtotal × tax% / 100, 2)`, `total = subtotal + tax + shipping` | `server/money.js` (`computeQuotationTotals`, `lineTotalFor`) |
+| The client supplies only unit prices, a tax percentage and a shipping amount; every derived figure is computed server-side | `server/routes/rfqs.js`, `server/money.js` |
+
+### Security algorithms
+
+| Problem | Approach | Where |
+|---------|----------|-------|
+| Password storage | bcryptjs, cost 10; never returned in a response | `server/auth.js` |
+| Sessions | HS256 JWT in an httpOnly, SameSite=Lax cookie (Secure in production), 8-hour expiry | `server/auth.js` |
+| Password-reset tokens | 32 random bytes (256-bit) hex, single use, 30-minute expiry; issuing a new link replaces the old one | `server/routes/auth.js`, `server/auth.js` (`newResetToken`) |
+| Brute-force login | Per IP + email counter, 10 attempts per 15 minutes → `429`; successful requests are not counted | `server/rateLimit.js`, `server/routes/auth.js` |
+| Rate-limit storage | Redis first (Upstash REST or `rediss://` TCP); on any Redis failure a `FailOpenStore` falls back to a PostgreSQL-backed store and a 30-second cooldown stops per-request timeouts | `server/rateLimit.js`, `server/redis.js` |
+| Read cache | Versioned keys: a write bumps a per-namespace version counter (`INCR`), so the next read misses immediately and stale entries expire on their own TTL; fail open | `server/cache.js` |
+| Row-level authorisation | `requireRole` guards plus vendor scoping: a vendor sees only its own records, and an out-of-scope id answers `404` rather than `403` so ids cannot be probed | `server/auth.js`, `server/routes/*.js` |
+| CSV injection | Cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with a quote before export | `server/services/reports.js` (`csvCell`) |
+
+### Data processing
+
+| Problem | Approach | Where |
+|---------|----------|-------|
+| Choosing the lowest quotation | Every quotation is re-validated first; a quotation is excluded with a reason when the currency differs, an item is missing, an item is stray, a line total is wrong or the totals disagree. Among the comparable ones the lowest total wins, ties broken by earliest submission | `server/routes/rfqs.js` (`buildComparison`) |
+| Multi-currency spend | Spend is never summed across currencies: the dominant currency of the period is reported in detail and every currency bucket is returned so the UI can say what it excluded | `server/services/reports.js` (`pickCurrency`, `buildOverview`) |
+| Sparse months | The month buckets are generated from the range, so a month with no orders still renders | `server/services/reports.js` (`monthBuckets`) |
+| Report range validation | Half-open UTC interval, default 90 days, inverted or over-366-day ranges rejected with `422` | `server/services/reports.js` (`resolveRange`) |
+| Notification fan-out | One row per unique recipient, the acting user excluded; a duplicate id never creates a duplicate row | `server/notify.js` (`notifyUsers`) |
+| Audit strictness | An audit write inside a business transaction fails the transaction (no unrecorded change); auth events pass `strict: false` so a sign-in never fails on an audit hiccup | `server/audit.js` |
+
+### What this is not
+
+No custom graph, ranking, scheduling or ML algorithm is implemented. The
+interesting part is the system design: database-enforced invariants, row locks
+around check-then-write, immutable snapshots that block silent changes, idempotent
+document generation, and a cache/rate-limit layer that fails open instead of
+taking the API down.
+
+---
+
+## 9. Screenshots
 
 Captured from the running application (`npm run screenshots` drives a local Chromium browser;
 set `CHROME_PATH` if Brave/Chrome is installed elsewhere).
@@ -647,7 +715,7 @@ touches records titled `Demo:`.
 
 ---
 
-## 9. Design notes
+## 10. Design notes
 
 The UI follows the supplied VendorBridge wireframes: a dark green top bar, light sidebar,
 flat cards, uppercase table headers, compact rows, and green/amber/red status chips. Craft
@@ -657,7 +725,7 @@ and short motion that respects `prefers-reduced-motion`.
 
 ---
 
-## 10. Known limitations (documented honestly)
+## 11. Known limitations (documented honestly)
 
 - **Email delivery**: password-reset links are dispatched through Resend when `RESEND_API_KEY` is
   set (sender configurable via `EMAIL_FROM`). Without a provider configured, development runs
@@ -707,7 +775,7 @@ and short motion that respects `prefers-reduced-motion`.
 
 ---
 
-## 11. Submission checklist
+## 12. Submission checklist
 
 | Requirement | Status |
 | --- | --- |
