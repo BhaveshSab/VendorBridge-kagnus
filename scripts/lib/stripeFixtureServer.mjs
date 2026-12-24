@@ -189,7 +189,8 @@ export async function startStripeFixtureServer({ port = 0, secretKey = process.e
         currency: intent.currency,
         status: "succeeded",
         payment_intent: intent.id,
-        livemode: false,
+        // Match Stripe's current Refund object: mode belongs to the verified
+        // PaymentIntent/event context, not to the Refund object itself.
         metadata: body.metadata || {},
         reason: null,
         failure_code: null,

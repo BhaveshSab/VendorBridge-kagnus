@@ -142,7 +142,10 @@ async function processEvent(event) {
       await prisma.stripeEvent.update({ where: { id: event.id }, data: { paymentId: payment.id } });
       const results = [];
       for (const refund of refunds) {
-        const result = await recordStripeRefund({ paymentId: payment.id, refund });
+        // Current Stripe Refund objects omit livemode. constructStripeEvent has
+        // already verified the event's top-level mode; use it only as a default
+        // and preserve an explicit object mode so live refunds remain rejected.
+        const result = await recordStripeRefund({ paymentId: payment.id, refund: { livemode: event.livemode, ...refund } });
         results.push({ refundId: refund.id, status: result.refund.status, posted: result.posted === true, created: result.created });
       }
       return { paymentId: payment.id, refunds: results };

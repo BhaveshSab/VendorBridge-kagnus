@@ -74,7 +74,7 @@ Other scripts:
 | `node scripts/e2e-week4.mjs` | Week 4 QA harness: 80 HTTP/browser/database checks (notifications, audit, reports, CSV, PDF/email, roles) |
 | `npm run test:e2e:notifications` | 49-check notification lifecycle: every event (including rejection and cancellation), recipient, actor exclusion and per-user scope (app running) |
 | `npm run test:e2e:payments-ledger` | 87-check AP/ledger/refund/locking/trigger/RBAC suite, including keyless Checkout behavior |
-| `npm run test:e2e:stripe-checkout-api` | 40-check real-SDK/loopback Checkout API suite with deterministic webhook/admin races |
+| `npm run test:e2e:stripe-checkout-api` | 41-check real-SDK/loopback Checkout API suite with deterministic webhook/admin races and real-shaped refunds |
 | `npm run test:e2e:stripe-webhooks` | 54-check signed webhook, refund and reconciliation suite (fixture app running) |
 | `npm run test:e2e:stripe-ui` | 21-check real React role/Checkout/refund/reconciliation browser suite (`CHROME_PATH` required) |
 | `npm run db:cleanup-tests` | Remove only `@vendorbridge.test` accounts/vendors, `[smoke]` RFQs and their notifications created by the test suites |
@@ -377,7 +377,7 @@ scripts/
   e2e-week3.mjs      Week 3 browser E2E suite (106 checks: approval → PO → invoice, PDF, email)
   e2e-week4-notifications.mjs  49-check notification events, recipients and scope (cleans its chains)
   e2e-payments-ledger.mjs      87-check manual AP/ledger/refund/trigger suite
-  e2e-stripe-checkout-api.mjs  40-check hosted Checkout API and race suite
+  e2e-stripe-checkout-api.mjs  41-check hosted Checkout API, real-shaped refund and race suite
   e2e-stripe-webhooks.mjs      54-check signed webhook/refund/reconciliation suite
   e2e-stripe-ui.mjs            21-check real React payment role/browser suite
   lib/stripeFixtureServer.mjs  loopback-only Stripe API double (never mounted in the app)

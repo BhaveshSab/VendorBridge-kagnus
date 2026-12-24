@@ -185,11 +185,11 @@ async function main() {
     currency: "inr",
     status,
     payment_intent: payment.stripePaymentIntentId,
-    livemode: false,
+    // Real Stripe Refund objects omit livemode; the signed event supplies it.
     metadata: { reason: "Fixture refund" },
   });
   const partial = await sendEvent(anon, "charge.refund.updated", refund(`re_${unique()}`, 1000));
-  await expectStatus("signed successful refund posts its reversal", partial.response, 200, (body) => body?.refunds?.[0]?.posted === true);
+  await expectStatus("signed real-shaped refund without object livemode posts its reversal", partial.response, 200, (body) => body?.refunds?.[0]?.posted === true);
   storedInvoice = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
   check("partial refund preserves gross settled and increases outstanding", storedInvoice.amountSettled.equals(55) && storedInvoice.amountRefunded.equals(10) && outstandingFor(storedInvoice).equals(70) && storedInvoice.settlementStatus === "partially_paid");
   const partialRow = await prisma.paymentRefund.findUniqueOrThrow({ where: { stripeRefundId: partial.event.data.object.id }, include: { journalEntry: { include: { lines: { include: { account: true } } } } } });
@@ -207,7 +207,7 @@ async function main() {
   const afterPendingSuccess = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
   check("pending-to-success transition posts exactly one five-unit reversal", (await prisma.paymentRefund.count({ where: { stripeRefundId: pendingId, status: "succeeded", journalEntryId: { not: null } } })) === 1 && afterPendingSuccess.amountRefunded.equals(15) && outstandingFor(afterPendingSuccess).equals(75));
 
-  const missingRefundIntent = await sendEvent(anon, "charge.refund.updated", { id: `re_${unique()}`, object: "refund", amount: 500, currency: "inr", status: "succeeded", livemode: false, metadata: {} });
+  const missingRefundIntent = await sendEvent(anon, "charge.refund.updated", { id: `re_${unique()}`, object: "refund", amount: 500, currency: "inr", status: "succeeded", metadata: {} });
   await expectStatus("refund without a PaymentIntent is rejected", missingRefundIntent.response, 422, (body) => body?.error?.code === "stripe_refund_mismatch");
   const liveRefund = await sendEvent(anon, "charge.refund.updated", { ...refund(`re_${unique()}`, 500), livemode: true });
   await expectStatus("live-mode refund object is rejected in test mode", liveRefund.response, 422, (body) => body?.error?.code === "stripe_refund_mismatch");
@@ -255,7 +255,7 @@ async function main() {
   const mismatchedCheckout = await sendEvent(anon, "checkout.session.completed", checkoutFor(expiredPayment, invoice, { amount: 501 }));
   await expectStatus("Checkout amount mismatch is rejected", mismatchedCheckout.response, 422, (body) => body?.error?.code === "stripe_payment_mismatch");
 
-  const checkoutRefund = await sendEvent(anon, "charge.refund.updated", { id: `re_${unique()}`, object: "refund", amount: 500, currency: "inr", status: "succeeded", payment_intent: checkoutPayment.stripePaymentIntentId, livemode: false, metadata: { reason: "Checkout fixture refund" } });
+  const checkoutRefund = await sendEvent(anon, "charge.refund.updated", { id: `re_${unique()}`, object: "refund", amount: 500, currency: "inr", status: "succeeded", payment_intent: checkoutPayment.stripePaymentIntentId, metadata: { reason: "Checkout fixture refund" } });
   await expectStatus("refund against a Checkout PaymentIntent posts correctly", checkoutRefund.response, 200, (body) => body?.refunds?.[0]?.posted === true);
   checkoutInvoice = await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
   check("Checkout refund restores AP and increases outstanding", checkoutInvoice.amountRefunded.equals(45) && outstandingFor(checkoutInvoice).equals(80));

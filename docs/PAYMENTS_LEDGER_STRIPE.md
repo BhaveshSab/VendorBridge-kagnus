@@ -1,10 +1,10 @@
 # AP ledger and buyer-initiated Stripe Checkout
 
-## Status and remaining acceptance test
+## Status and acceptance verification
 
 The AP ledger, manual bank settlement, refunds, reconciliation, role-scoped UI, and buyer-initiated **Stripe test-mode hosted Checkout** are implemented. Automated verification uses PostgreSQL, the real Stripe SDK, signed webhooks, a loopback Stripe API double, and a real React browser.
 
-**Not yet performed: a real Stripe test-mode hosted card click-through.** No real `sk_test_` key or real Stripe webhook signing secret was available in the automated environment. The loopback fixture is not a Stripe emulator and must not be represented as real Stripe verification. The manual acceptance steps in [Resume with real Stripe test mode](#resume-with-real-stripe-test-mode) remain required, including a real hosted card payment, real signed delivery, refund, reconciliation, and deployed post-checks.
+Real-provider acceptance is separate from fixture verification. Use [Resume with real Stripe test mode](#resume-with-real-stripe-test-mode) as the reproducible runbook and record the deployment, test amounts, hosted-card result, signed event receipts, refund, reconciliation, and ledger evidence for each run. The loopback fixture is not a Stripe emulator and must never be represented as real Stripe verification.
 
 Stripe Connect, destination charges, transfers, VendorBridge-to-vendor payouts, and vendor onboarding are deliberately **not** part of this flow. The buyer pays the vendor invoice on Stripe hosted Checkout; VendorBridge records the resulting settlement in its own AP ledger.
 
@@ -68,7 +68,7 @@ Hosted Checkout does **not** require a browser publishable key. Never expose the
 | `STRIPE_PUBLISHABLE_KEY` | Optional | Not needed for hosted Checkout |
 | `STRIPE_API_BASE` | Fixture tests only | Loopback Stripe API double; **unset for real Stripe** and forbidden in production |
 
-With credentials absent, `/api/payments/config` reports Stripe disabled and Checkout returns 503 without disabling manual bank AP. A live secret reports `live_disabled`. Signed live-mode events and live-mode refund objects are rejected even if someone possesses the test webhook secret.
+With credentials absent, `/api/payments/config` reports Stripe disabled and Checkout returns 503 without disabling manual bank AP. A live secret reports `live_disabled`. Signed live-mode events and explicitly live-mode refund objects are rejected even if someone possesses the test webhook secret. Current Stripe Refund objects omit `livemode`: admin refunds therefore retrieve and validate the original PaymentIntent with `livemode: false`, while webhook refunds inherit the already-verified top-level event mode only when the object omits its own mode.
 
 ## Automated verification
 
@@ -79,7 +79,7 @@ All database-resetting commands require a disposable loopback database whose nam
 | TypeScript | Pass | `npm run typecheck` |
 | Production build | Pass | `npm run build` |
 | Manual AP, refunds, locks, triggers, RBAC and keyless Checkout | **87/87** | `npm run test:e2e:payments-ledger` with the keyless app running and `APP_URL` set |
-| Real-SDK/loopback Checkout API and deterministic races | **40/40** | `npm run test:e2e:stripe-checkout-api` |
+| Real-SDK/loopback Checkout API and deterministic races | **41/41** | `npm run test:e2e:stripe-checkout-api` |
 | Signed webhook, refund and reconciliation lifecycle | **54/54** | `npm run test:e2e:stripe-webhooks` with the fixture and app running |
 | Real React role/Checkout/refund/reconciliation browser flow | **21/21** | `npm run test:e2e:stripe-ui` with `CHROME_PATH` set |
 | Legacy API smoke | **227/227** | `npm run test:api` with the intended demo seeders |
@@ -88,7 +88,7 @@ All database-resetting commands require a disposable loopback database whose nam
 | Notification lifecycle | **49/49** | `npm run test:e2e:notifications` |
 | Week 4 HTTP/browser/database suite | **80/80** | `npm run test:e2e:week4` |
 
-The 40-check Checkout suite includes concurrent over-reservation, changed idempotency payloads, a paused Checkout response racing a paid webhook, and a stale admin retrieval racing settlement. The 21-check browser suite intercepts the fixture hosted navigation; it does not enter a card on Stripe.
+The 41-check Checkout suite includes concurrent over-reservation, changed idempotency payloads, a paused Checkout response racing a paid webhook, a stale admin retrieval racing settlement, and a real-shaped Refund without `livemode` following verified PaymentIntent retrieval. The 21-check browser suite intercepts the fixture hosted navigation; it does not enter a card on Stripe.
 
 For the legacy 227-check smoke suite, apply the documented demo data after the base seed and while the app is running:
 
@@ -190,4 +190,4 @@ Copy the `whsec_...` value printed by Stripe CLI into `STRIPE_WEBHOOK_SECRET` fo
 - Repeat the real hosted card, refund, and admin reconciliation flow against the deployed HTTPS origin. Check provider Dashboard events and application logs, not only the browser return page.
 - Verify the deployed CSP still permits the hosted Stripe navigation and that no secret appears in the frontend bundle or browser configuration.
 
-Until those real-provider steps are completed, the correct status is **fixture-verified, real Stripe test-mode acceptance pending**.
+A real-provider run is complete only when the hosted payment, signed delivery, refund, admin reconciliation, and deployed ledger checks all pass. Otherwise, report the precise remaining step; never substitute fixture success or a browser return page for provider acceptance.

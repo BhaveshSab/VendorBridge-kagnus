@@ -579,7 +579,16 @@ export async function recordStripeRefund({ paymentId, refund: suppliedRefund = n
     if (amount.gt(remaining)) throw new ApiError(422, `Refund exceeds the refundable amount of ${moneyOut(remaining)} ${payment.currency}.`, { code: "over_refund" });
     const stripe = stripeClient();
     if (!stripe) throw new ApiError(503, "Stripe refunds require Stripe configuration.", { code: "stripe_not_configured" });
+    if (!payment.stripePaymentIntentId) throw new ApiError(422, "Stripe refund is missing its original PaymentIntent.", { code: "stripe_refund_mismatch" });
     try {
+      // Refund objects do not expose livemode in Stripe's current API. Verify
+      // the original PaymentIntent instead of trusting an absent field or a
+      // caller-supplied assertion. The explicit refund mode, when present,
+      // still wins below so a live refund object can never be normalized away.
+      const intent = await stripe.paymentIntents.retrieve(payment.stripePaymentIntentId);
+      if (!intentMatchesInvoice(intent, payment)) {
+        throw new ApiError(422, "Stripe PaymentIntent does not match the stored test payment.", { code: "stripe_payment_mismatch" });
+      }
       refund = existing?.stripeRefundId
         ? await stripe.refunds.retrieve(existing.stripeRefundId)
         : await stripe.refunds.create({
@@ -587,8 +596,10 @@ export async function recordStripeRefund({ paymentId, refund: suppliedRefund = n
             amount: stripeMinorUnits(amount, payment.currency),
             metadata: { paymentId: String(paymentId), invoiceId: String(payment.invoiceId), vendorbridgeKey: key, reason: String(reason || "").slice(0, 240) },
           }, { idempotencyKey: `vendorbridge:refund:${key}` });
+      refund = { livemode: intent.livemode, ...refund };
     } catch (error) {
-      throw new ApiError(502, error?.message || "Stripe could not create the refund.", { code: "stripe_upstream" });
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(502, error?.message || "Stripe could not verify or create the refund.", { code: "stripe_upstream" });
     }
   }
 

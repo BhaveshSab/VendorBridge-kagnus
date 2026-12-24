@@ -239,10 +239,15 @@ async function main() {
 
   console.log("\n== 5. Provider refund and currency/keyless safety");
   const refundBody = { amount: "10.00", reason: "Buyer return", idempotencyKey: `checkout-refund-${Date.now()}` };
+  const requestCountBeforeRefund = (await fixture.state()).requests.length;
   const refunded = await procurement("POST", `/payments/${paymentId}/refund`, refundBody);
   await expectStatus("Stripe refund uses the original buyer PaymentIntent", refunded, 201, (response) => response?.refund?.amount === "10.00" && response?.refund?.status === "succeeded" && response?.settlement?.amountRefunded === "10.00");
   state = await fixture.state();
-  const refundRequest = state.requests.find((request) => request.method === "POST" && request.path === "/v1/refunds");
+  const refundRequests = state.requests.slice(requestCountBeforeRefund);
+  const intentVerificationIndex = refundRequests.findIndex((request) => request.method === "GET" && request.path === `/v1/payment_intents/${paidSession.payment_intent}`);
+  const refundRequestIndex = refundRequests.findIndex((request) => request.method === "POST" && request.path === "/v1/refunds");
+  const refundRequest = refundRequests[refundRequestIndex];
+  check("real-shaped Refund without livemode follows verified test PaymentIntent retrieval", refunded.status === 201 && intentVerificationIndex >= 0 && refundRequestIndex > intentVerificationIndex && state.refunds.some((refund) => refund.id === refunded.body?.refund?.stripeRefundId && !Object.hasOwn(refund, "livemode")));
   check("refund request has fixed minor units and no Connect destination", refundRequest?.body?.amount === "1000" && refundRequest?.body?.payment_intent === paidSession.payment_intent && !/connect|destination|transfer_data/i.test(refundRequest.raw));
   const refundReplay = await procurement("POST", `/payments/${paymentId}/refund`, refundBody);
   await expectStatus("refund idempotency replay does not call Stripe again", refundReplay, 200, (response) => response?.refund?.id === refunded.body?.refund?.id);
