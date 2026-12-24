@@ -75,6 +75,7 @@ async function main() {
     body?.stripeEnabled === false && body?.publishableKey === null,
   );
   check("test runner has no Stripe secret", !process.env.STRIPE_SECRET_KEY);
+  await expectStatus("keyless buyer Checkout fails closed without disabling bank AP", await procurement("POST", "/invoices/1/payments/stripe-checkout", { amount: "1.00", idempotencyKey: "keyless-checkout-check" }), 503, (body) => body?.error?.code === "stripe_not_configured");
   const accounts = await prisma.account.findMany();
   check("migration seeds five accounts for each of six currencies", accounts.length === 30, `accounts=${accounts.length}`);
   check(
@@ -202,9 +203,9 @@ async function main() {
   const settlementJournal = await prisma.journalEntry.findFirstOrThrow({ where: { paymentId, sourceType: "bank_settlement" } });
   check("refund links reversalOfId to the original settlement", refundJournal.reversalOfId === settlementJournal.id);
   check(
-    "refund posts the specified Dr AP / Cr original cash rail",
-    refundJournal.lines.find((line) => line.account.code === "2000-AP")?.debit.toFixed(2) === "10.00" &&
-      refundJournal.lines.find((line) => line.account.code === "1000-CASH")?.credit.toFixed(2) === "10.00",
+    "refund reverses settlement as Dr original cash rail / Cr AP",
+    refundJournal.lines.find((line) => line.account.code === "1000-CASH")?.debit.toFixed(2) === "10.00" &&
+      refundJournal.lines.find((line) => line.account.code === "2000-AP")?.credit.toFixed(2) === "10.00",
   );
   await expectStatus("same refund key with a changed reason conflicts", await procurement("POST", `/payments/${paymentId}/refund`, { ...refundBody, reason: "Changed" }), 409);
   const vendorRefunds = await vendor("GET", `/invoices/${invoice.id}/payments`);
@@ -288,7 +289,7 @@ async function main() {
   await expectStatus("journal filters find the invoice history", filtered, 200, (body) => body?.total >= 4 && body?.items?.every((row) => row.currency === "INR" && row.invoiceId === invoice.id));
   const reconciliation = await manager("GET", "/ledger/reconciliation");
   await expectStatus("reconciliation derives AP and both payment rails", reconciliation, 200, (body) =>
-    body?.items?.length >= 2 && body?.items?.every((row) => row.apVariance === "0.00" && row.rails.every((rail) => rail.reconciled)),
+    body?.items?.length >= 2 && body?.openItemsAgree === true && body?.reconciled === true && body?.items?.every((row) => row.apVariance === "0.00" && row.openItemVariance === "0.00" && row.openItemsAgree === true && row.reconciled === true && row.rails.every((rail) => rail.reconciled && rail.variance === "0.00")),
   );
   check("reconciliation keeps INR and USD in separate rows", new Set(reconciliation.body?.items?.map((row) => row.currency)).size === reconciliation.body?.items?.length);
   const cash = await prisma.account.findUniqueOrThrow({ where: { code_currency: { code: "1000-CASH", currency: "INR" } } });

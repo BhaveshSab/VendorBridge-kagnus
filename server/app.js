@@ -13,6 +13,7 @@ import { invoicePaymentsRouter, paymentRouter } from "./routes/payments.js";
 import notificationRoutes from "./routes/notifications.js";
 import purchaseOrderRoutes from "./routes/purchaseOrders.js";
 import reportRoutes from "./routes/reports.js";
+import stripeWebhookRoutes from "./routes/stripeWebhook.js";
 import rfqRoutes from "./routes/rfqs.js";
 import vendorRoutes from "./routes/vendors.js";
 
@@ -40,6 +41,9 @@ function isDatabaseBusy(error) {
 }
 
 app.disable("x-powered-by");
+// Stripe signatures cover the exact bytes, so this route must precede JSON,
+// cookies, optional authentication and every other body-consuming middleware.
+app.use("/api/webhooks", stripeWebhookRoutes);
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
 app.use("/api", (_req, res, next) => {
@@ -55,7 +59,7 @@ app.use((req, res, next) => {
   if (isProduction) {
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src 'self'",
+      "default-src 'self'; img-src 'self' data: https://*.stripe.com; style-src 'self' 'unsafe-inline' https://*.stripe.com; script-src 'self' https://js.stripe.com; frame-src https://js.stripe.com https://hooks.stripe.com; font-src 'self' data:; connect-src 'self' https://api.stripe.com",
     );
   }
   const origin = req.headers.origin;

@@ -397,24 +397,32 @@ model Account {
 }
 
 model Payment {
-  id             Int             @id @default(autoincrement())
-  invoiceId      Int             @map("invoice_id")
-  amount         Decimal         @db.Decimal(14, 2)
-  currency       String
-  method         String
-  status         String          @default("pending")
-  amountRefunded Decimal         @default(0) @map("amount_refunded") @db.Decimal(14, 2)
-  reference      String?
-  idempotencyKey String          @unique @map("idempotency_key")
-  failureCode    String?         @map("failure_code")
-  failureMessage String?         @map("failure_message")
-  paidAt         DateTime?       @map("paid_at")
-  createdBy      Int?            @map("created_by")
-  createdAt      DateTime        @default(now()) @map("created_at")
-  updatedAt      DateTime        @updatedAt @map("updated_at")
-  invoice        Invoice         @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
-  refunds        PaymentRefund[]
-  journalEntries JournalEntry[]
+  id                      Int             @id @default(autoincrement())
+  invoiceId               Int             @map("invoice_id")
+  amount                  Decimal         @db.Decimal(14, 2)
+  currency                String
+  method                  String
+  status                  String          @default("pending")
+  amountRefunded          Decimal         @default(0) @map("amount_refunded") @db.Decimal(14, 2)
+  reference               String?
+  idempotencyKey          String          @unique @map("idempotency_key")
+  failureCode             String?         @map("failure_code")
+  failureMessage          String?         @map("failure_message")
+  stripePaymentIntentId   String?         @unique @map("stripe_payment_intent_id")
+  stripeChargeId          String?         @map("stripe_charge_id")
+  stripeClientSecret      String?         @map("stripe_client_secret") @db.Text
+  stripeCheckoutSessionId String?         @unique @map("stripe_checkout_session_id")
+  stripeCheckoutUrl       String?         @map("stripe_checkout_url") @db.Text
+  stripeStatus            String?         @map("stripe_status")
+  stripeAmountMinor       Int?            @map("stripe_amount_minor")
+  stripeCurrency          String?         @map("stripe_currency")
+  paidAt                  DateTime?       @map("paid_at")
+  createdBy               Int?            @map("created_by")
+  createdAt               DateTime        @default(now()) @map("created_at")
+  updatedAt               DateTime        @updatedAt @map("updated_at")
+  invoice                 Invoice         @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  refunds                 PaymentRefund[]
+  journalEntries          JournalEntry[]
 
   @@index([invoiceId, createdAt])
   @@index([status])
@@ -474,6 +482,8 @@ model PaymentRefund {
   idempotencyKey String        @unique @map("idempotency_key")
   failureCode    String?       @map("failure_code")
   failureMessage String?       @map("failure_message")
+  stripeRefundId String?       @unique @map("stripe_refund_id")
+  stripeStatus   String?       @map("stripe_status")
   createdBy      Int?          @map("created_by")
   createdAt      DateTime      @default(now()) @map("created_at")
   updatedAt      DateTime      @updatedAt @map("updated_at")
@@ -484,6 +494,21 @@ model PaymentRefund {
   @@index([paymentId, createdAt])
   @@index([invoiceId])
   @@map("payment_refunds")
+}
+
+model StripeEvent {
+  id             String    @id @map("id")
+  type           String
+  status         String    @default("processing")
+  paymentId      Int?      @map("payment_id")
+  failureMessage String?   @map("failure_message") @db.Text
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  processedAt    DateTime? @map("processed_at")
+
+  @@index([status, createdAt])
+  @@index([paymentId])
+  @@map("stripe_events")
 }
 
 model RateLimit {

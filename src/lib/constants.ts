@@ -6,6 +6,7 @@ import {
   FileText,
   History,
   LayoutDashboard,
+  Landmark,
   ReceiptText,
   UserRound,
 } from "lucide-react";
@@ -95,6 +96,7 @@ export const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     items: [
       { label: "Reports", to: "/reports", icon: BarChart3, roles: ["admin", "procurement", "manager"] },
       { label: "Activity log", to: "/activity", icon: History, roles: ["admin", "procurement", "manager"] },
+      { label: "Payments & ledger", to: "/ledger", icon: Landmark, roles: ["admin", "procurement", "manager"] },
     ],
   },
 ];

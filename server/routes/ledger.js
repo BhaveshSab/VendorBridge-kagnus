@@ -4,6 +4,7 @@ import { parse, requireAuth, requireRole } from "../auth.js";
 import { prisma } from "../db.js";
 import { ACCOUNT } from "../ledger.js";
 import { moneyOut, roundMoney, toDecimal } from "../money.js";
+import { publicStripeConfig } from "../stripe.js";
 
 const router = Router();
 router.use(requireAuth, requireRole("admin", "procurement", "manager"));
@@ -135,7 +136,7 @@ router.get("/trial-balance", async (_req, res) => {
 });
 
 router.get("/reconciliation", async (_req, res) => {
-  const [invoiceGroups, apGroups, paymentGroups, accounts, lineGroups] = await Promise.all([
+  const [invoiceGroups, apGroups, paymentGroups, accounts, lineGroups, stripeEventGroups] = await Promise.all([
     prisma.invoice.groupBy({
       by: ["currency"],
       _count: { _all: true },
@@ -157,6 +158,7 @@ router.get("/reconciliation", async (_req, res) => {
       where: { account: { code: { in: [ACCOUNT.CASH, ACCOUNT.STRIPE_CLEARING] } } },
       _sum: { debit: true, credit: true },
     }),
+    prisma.stripeEvent.groupBy({ by: ["status"], _count: { _all: true } }),
   ]);
   const apByCurrency = new Map(apGroups.map((row) => [row.currency, row._sum]));
   const lineByAccount = new Map(lineGroups.map((row) => [row.accountId, row._sum]));
@@ -174,7 +176,7 @@ router.get("/reconciliation", async (_req, res) => {
     // Reconcile the actual required posting convention independently from the
     // open-item balance. The latter is exposed separately so a refund convention
     // can never be hidden by a net-zero trial balance.
-    const expectedApMovement = roundMoney(total.minus(settled).minus(refunded));
+    const expectedApMovement = roundMoney(total.minus(settled).plus(refunded));
     const openItemVariance = roundMoney(apBalance.minus(outstanding));
     const rails = [ACCOUNT.CASH, ACCOUNT.STRIPE_CLEARING].map((code) => {
       const method = code === ACCOUNT.CASH ? "bank" : "stripe";
@@ -186,7 +188,7 @@ router.get("/reconciliation", async (_req, res) => {
       const payments = paymentGroups.filter((row) => row.currency === currency && row.method === method);
       const paid = sum(payments.map((row) => row._sum.amount));
       const returned = sum(payments.map((row) => row._sum.amountRefunded));
-      const expected = paid.add(returned).negated();
+      const expected = returned.minus(paid);
       const variance = roundMoney(actual.minus(expected));
       return {
         accountCode: code,
@@ -211,14 +213,22 @@ router.get("/reconciliation", async (_req, res) => {
       openItemVariance: moneyOut(openItemVariance),
       openItemsAgree: openItemVariance.equals(0),
       rails,
-      reconciled: apVariance.equals(0) && rails.every((rail) => rail.reconciled),
+      reconciled: apVariance.equals(0) && openItemVariance.equals(0) && rails.every((rail) => rail.reconciled),
     };
   });
   res.json({
     items,
     reconciled: items.every((row) => row.reconciled),
     openItemsAgree: items.every((row) => row.openItemsAgree),
-    stripe: { enabled: false, events: { total: 0, processed: 0, failed: 0, pending: 0 } },
+    stripe: {
+      enabled: publicStripeConfig().stripeEnabled,
+      events: {
+        total: stripeEventGroups.reduce((count, row) => count + row._count._all, 0),
+        processed: stripeEventGroups.find((row) => row.status === "processed")?._count._all || 0,
+        failed: stripeEventGroups.find((row) => row.status === "failed")?._count._all || 0,
+        pending: stripeEventGroups.find((row) => row.status === "processing")?._count._all || 0,
+      },
+    },
   });
 });
 

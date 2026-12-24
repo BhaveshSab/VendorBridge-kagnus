@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { ApiError } from "./auth.js";
 import { prisma } from "./db.js";
 import { moneyOut, roundMoney, toDecimal } from "./money.js";
+import { fromStripeMinorUnits, intentMatchesInvoice, stripeClient, stripeIntentData, stripeMinorUnits } from "./stripe.js";
 
 export const ACCOUNT = {
   CASH: "1000-CASH",
@@ -221,6 +222,7 @@ export function paymentOut(payment, { revealInternal = true } = {}) {
     method: payment.method,
     status: payment.status,
     amountRefunded: moneyOut(payment.amountRefunded),
+    refundableAmount: moneyOut(roundMoney(toDecimal(payment.amount).minus(toDecimal(payment.amountRefunded || 0)))),
     reference: revealInternal ? reference : safeReference,
     paidAt: payment.paidAt
       ? revealInternal
@@ -272,6 +274,9 @@ export async function recordBankPayment({ invoiceId, amount: rawAmount, referenc
     return await prisma.$transaction(
       async (tx) => {
         const invoice = await lockInvoice(tx, invoiceId);
+        if (!["issued", "paid"].includes(invoice.status)) {
+          throw new ApiError(422, "Only an issued invoice can receive a settlement.", { code: "invoice_not_issued" });
+        }
         const existing = await tx.payment.findUnique({
           where: { idempotencyKey: key },
           include: { refunds: { orderBy: { createdAt: "asc" } } },
@@ -287,7 +292,7 @@ export async function recordBankPayment({ invoiceId, amount: rawAmount, referenc
         }
 
         const pending = await tx.payment.aggregate({
-          where: { invoiceId, status: "pending" },
+          where: { invoiceId, status: { in: ["pending", "processing"] } },
           _sum: { amount: true },
         });
         const reserved = toDecimal(pending._sum.amount || 0);
@@ -427,8 +432,8 @@ export async function recordBankRefund({ paymentId, amount: rawAmount, reason = 
           memo: `Refund against invoice ${invoice.number}`,
           postedAt: timestamp,
           lines: [
-            { accountCode: ACCOUNT.AP, debit: amount, credit: 0, description: "Refund posted against vendor payable" },
-            { accountCode: railCode, debit: 0, credit: amount, description: "Refund on original payment rail" },
+            { accountCode: railCode, debit: amount, credit: 0, description: "Reverse the original payment rail" },
+            { accountCode: ACCOUNT.AP, debit: 0, credit: amount, description: "Restore the vendor payable after refund" },
           ],
         });
         await tx.paymentRefund.update({ where: { id: refund.id }, data: { journalEntryId: entry.id } });
@@ -463,4 +468,231 @@ export async function recordBankRefund({ paymentId, amount: rawAmount, reason = 
     }
     throw error;
   }
+}
+
+export async function lockedStripePayment(tx, paymentId) {
+  const found = await tx.payment.findUnique({ where: { id: paymentId }, select: { invoiceId: true } });
+  if (!found) throw new ApiError(404, "Payment not found.", { code: "not_found" });
+  const invoice = await lockInvoice(tx, found.invoiceId);
+  await tx.$queryRaw(Prisma.sql`SELECT id FROM payments WHERE id = ${paymentId} FOR UPDATE`);
+  const payment = await tx.payment.findUniqueOrThrow({
+    where: { id: paymentId },
+    include: { refunds: { orderBy: { createdAt: "asc" } } },
+  });
+  if (payment.method !== "stripe") {
+    throw new ApiError(422, "This operation requires a Stripe payment.", { code: "invalid_payment_method" });
+  }
+  return { invoice, payment };
+}
+
+/** Apply a verified successful PaymentIntent exactly once. */
+export async function recordStripeSettlement({ paymentId, intent, userId = null }) {
+  if (!intent || intent.status !== "succeeded") {
+    throw new ApiError(409, "Only a successful Stripe PaymentIntent can be settled.", { code: "payment_not_succeeded" });
+  }
+  return prisma.$transaction(async (tx) => {
+    const { invoice, payment } = await lockedStripePayment(tx, paymentId);
+    if (!intentMatchesInvoice(intent, payment)) {
+      throw new ApiError(422, "Stripe intent does not match the stored payment.", { code: "stripe_payment_mismatch" });
+    }
+    const original = await settlementJournalFor(tx, paymentId);
+    if (original) {
+      return { payment, invoice, entry: original, created: false };
+    }
+    if (!["issued", "paid"].includes(invoice.status)) {
+      throw new ApiError(422, "Only an issued invoice can receive a settlement.", { code: "invoice_not_issued" });
+    }
+    const otherPending = await tx.payment.aggregate({
+      where: { invoiceId: invoice.id, id: { not: paymentId }, status: { in: ["pending", "processing"] } },
+      _sum: { amount: true },
+    });
+    const available = outstandingFor(invoice).minus(toDecimal(otherPending._sum.amount || 0));
+    const amount = roundMoney(payment.amount);
+    if (amount.gt(available)) {
+      throw new ApiError(422, `Payment exceeds the available outstanding amount of ${moneyOut(available)} ${invoice.currency}.`, { code: "overpayment" });
+    }
+    const timestamp = new Date();
+    const { entry } = await postJournalEntry(tx, {
+      sourceType: "stripe_settlement",
+      sourceKey: `payment:${paymentId}:settlement`,
+      invoiceId: invoice.id,
+      paymentId,
+      currency: invoice.currency,
+      memo: `Stripe settlement for invoice ${invoice.number}`,
+      postedAt: timestamp,
+      lines: [
+        { accountCode: ACCOUNT.AP, debit: amount, credit: 0, description: "Settle vendor payable through Stripe" },
+        { accountCode: ACCOUNT.STRIPE_CLEARING, debit: 0, credit: amount, description: "Stripe clearing paid" },
+      ],
+    });
+    const amountSettled = roundMoney(toDecimal(invoice.amountSettled).plus(amount));
+    const updatedInvoice = await tx.invoice.update({
+      where: { id: invoice.id },
+      data: { amountSettled, settlementStatus: settlementStatusFor(invoice.total, amountSettled, invoice.amountRefunded), updatedAt: timestamp },
+    });
+    const updatedPayment = await tx.payment.update({
+      where: { id: paymentId },
+      data: {
+        status: "succeeded",
+        paidAt: intent.created ? new Date(intent.created * 1000) : timestamp,
+        failureCode: null,
+        failureMessage: null,
+        createdBy: payment.createdBy || userId,
+        ...stripeIntentData(intent),
+      },
+      include: { refunds: { orderBy: { createdAt: "asc" } } },
+    });
+    return { payment: updatedPayment, invoice: updatedInvoice, entry, created: true };
+  }, { maxWait: 10000, timeout: 20000 });
+}
+
+/**
+ * Create a provider refund when asked by an authenticated route, then apply the
+ * provider object transactionally. Webhooks call the same function with their
+ * verified refund object; pending refunds never change invoice balances.
+ */
+export async function recordStripeRefund({ paymentId, refund: suppliedRefund = null, amount: rawAmount = null, reason = null, idempotencyKey, userId = null }) {
+  let refund = suppliedRefund;
+  let key = idempotencyKey || refund?.metadata?.vendorbridgeKey || refund?.metadata?.idempotencyKey || (refund?.id ? `stripe:${refund.id}` : "");
+  key = idempotencyInput(key);
+  if (!refund) {
+    const amount = moneyInput(rawAmount);
+    const existing = await prisma.paymentRefund.findUnique({ where: { idempotencyKey: key }, include: { payment: { include: { invoice: true } } } });
+    if (existing) {
+      if (existing.paymentId !== paymentId || !existing.amount.equals(amount) || (existing.reason || "") !== String(reason || "").trim()) {
+        // Never call the provider with a key already bound to different data.
+        throw new ApiError(409, "This idempotency key belongs to a different refund.", { code: "idempotency_key_conflict" });
+      }
+      if (existing.status === "succeeded" || existing.status === "failed") {
+        const payment = await prisma.payment.findUniqueOrThrow({ where: { id: paymentId }, include: { refunds: { orderBy: { createdAt: "asc" } } } });
+        const invoice = await prisma.invoice.findUniqueOrThrow({ where: { id: payment.invoiceId } });
+        return { refund: existing, payment, invoice, created: false, posted: false };
+      }
+    }
+    const payment = await prisma.payment.findUnique({ where: { id: paymentId }, include: { invoice: true, refunds: true } });
+    if (!payment) throw new ApiError(404, "Payment not found.", { code: "not_found" });
+    if (payment.method !== "stripe") throw new ApiError(422, "This operation requires a Stripe payment.", { code: "invalid_payment_method" });
+    if (!["succeeded", "partially_refunded"].includes(payment.status) || !payment.paidAt) {
+      throw new ApiError(409, "Only a succeeded payment can be refunded.", { code: "payment_not_succeeded" });
+    }
+    const remaining = roundMoney(toDecimal(payment.amount).minus(toDecimal(payment.amountRefunded)));
+    if (amount.gt(remaining)) throw new ApiError(422, `Refund exceeds the refundable amount of ${moneyOut(remaining)} ${payment.currency}.`, { code: "over_refund" });
+    const stripe = stripeClient();
+    if (!stripe) throw new ApiError(503, "Stripe refunds require Stripe configuration.", { code: "stripe_not_configured" });
+    try {
+      refund = existing?.stripeRefundId
+        ? await stripe.refunds.retrieve(existing.stripeRefundId)
+        : await stripe.refunds.create({
+            payment_intent: payment.stripePaymentIntentId,
+            amount: stripeMinorUnits(amount, payment.currency),
+            metadata: { paymentId: String(paymentId), invoiceId: String(payment.invoiceId), vendorbridgeKey: key, reason: String(reason || "").slice(0, 240) },
+          }, { idempotencyKey: `vendorbridge:refund:${key}` });
+    } catch (error) {
+      throw new ApiError(502, error?.message || "Stripe could not create the refund.", { code: "stripe_upstream" });
+    }
+  }
+
+  if (!refund?.id || refund.livemode !== false) {
+    throw new ApiError(422, "Stripe refund must have an ID and belong to test mode.", { code: "stripe_refund_mismatch" });
+  }
+  const amount = toDecimal(fromStripeMinorUnits(refund.amount, String(refund.currency || "").toUpperCase()));
+  return prisma.$transaction(async (tx) => {
+    const { invoice, payment } = await lockedStripePayment(tx, paymentId);
+    const refundIntentId = typeof refund.payment_intent === "string" ? refund.payment_intent : refund.payment_intent?.id;
+    if (!refundIntentId || refundIntentId !== payment.stripePaymentIntentId || String(refund.currency || "").toUpperCase() !== payment.currency || amount.lte(0)) {
+      throw new ApiError(422, "Stripe refund does not match the stored payment currency, intent or amount.", { code: "stripe_refund_mismatch" });
+    }
+    const existing = await tx.paymentRefund.findFirst({
+      where: { OR: [{ stripeRefundId: refund.id }, { idempotencyKey: key }] },
+    });
+    if (existing && (existing.paymentId !== paymentId || !toDecimal(existing.amount).equals(amount) || existing.currency !== String(refund.currency).toUpperCase())) {
+      throw new ApiError(409, "This Stripe refund belongs to different payment data.", { code: "idempotency_key_conflict" });
+    }
+    const refundStatus = refund.status || "succeeded";
+    if (!["succeeded", "pending", "failed"].includes(refundStatus)) {
+      throw new ApiError(422, "Unsupported Stripe refund status.", { code: "stripe_refund_status" });
+    }
+    if (existing?.status === "succeeded" || existing?.status === "failed" || refundStatus !== "succeeded") {
+      const saved = existing && !["succeeded", "failed"].includes(existing.status) && existing.status !== refundStatus
+        ? await tx.paymentRefund.update({
+            where: { id: existing.id },
+            data: {
+              status: refundStatus,
+              stripeStatus: refundStatus,
+              failureCode: refund.failure_code || null,
+              failureMessage: refund.failure_message || null,
+            },
+          })
+        : existing || await tx.paymentRefund.create({
+        data: {
+          paymentId,
+          invoiceId: invoice.id,
+          amount,
+          currency: invoice.currency,
+          status: refundStatus,
+          reason: String(refund.metadata?.reason || reason || refund.reason || "").slice(0, 240) || null,
+          idempotencyKey: key,
+          stripeRefundId: refund.id,
+          stripeStatus: refundStatus,
+          failureCode: refund.failure_code || null,
+          failureMessage: refund.failure_message || null,
+          createdBy: userId,
+        },
+      });
+      const currentPayment = await tx.payment.findUniqueOrThrow({ where: { id: paymentId }, include: { refunds: { orderBy: { createdAt: "asc" } } } });
+      return { refund: saved, payment: currentPayment, invoice, created: !existing, posted: false };
+    }
+    if (!["succeeded", "partially_refunded"].includes(payment.status) || !payment.paidAt) {
+      throw new ApiError(409, "Only a succeeded payment can be refunded.", { code: "payment_not_succeeded" });
+    }
+    const remaining = roundMoney(toDecimal(payment.amount).minus(toDecimal(payment.amountRefunded)));
+    if (amount.gt(remaining)) throw new ApiError(422, `Refund exceeds the refundable amount of ${moneyOut(remaining)} ${payment.currency}.`, { code: "over_refund" });
+    const original = await settlementJournalFor(tx, paymentId);
+    const railLine = original?.lines.find((line) => line.account.code === ACCOUNT.STRIPE_CLEARING && line.credit.gt(0));
+    if (!original || !railLine) throw new ApiError(409, "The original Stripe settlement journal is missing.", { code: "settlement_journal_missing" });
+    const timestamp = new Date();
+    const saved = existing
+      ? await tx.paymentRefund.update({ where: { id: existing.id }, data: { status: "succeeded", stripeStatus: "succeeded", stripeRefundId: refund.id, failureCode: null, failureMessage: null } })
+      : await tx.paymentRefund.create({
+          data: {
+            paymentId,
+            invoiceId: invoice.id,
+            amount,
+            currency: invoice.currency,
+            status: "succeeded",
+            stripeStatus: "succeeded",
+            reason: String(refund.metadata?.reason || reason || refund.reason || "").slice(0, 240) || null,
+            idempotencyKey: key,
+            stripeRefundId: refund.id,
+            createdBy: userId,
+          },
+        });
+    const { entry } = await postJournalEntry(tx, {
+      sourceType: "refund",
+      sourceKey: `refund:${saved.id}`,
+      invoiceId: invoice.id,
+      paymentId,
+      reversalOfId: original.id,
+      currency: invoice.currency,
+      memo: `Stripe refund against invoice ${invoice.number}`,
+      postedAt: timestamp,
+      lines: [
+        { accountCode: ACCOUNT.STRIPE_CLEARING, debit: amount, credit: 0, description: "Reverse Stripe clearing after refund" },
+        { accountCode: ACCOUNT.AP, debit: 0, credit: amount, description: "Restore vendor payable after Stripe refund" },
+      ],
+    });
+    await tx.paymentRefund.update({ where: { id: saved.id }, data: { journalEntryId: entry.id } });
+    const paymentRefunded = roundMoney(toDecimal(payment.amountRefunded).plus(amount));
+    const updatedPayment = await tx.payment.update({
+      where: { id: paymentId },
+      data: { amountRefunded: paymentRefunded, status: paymentRefunded.equals(toDecimal(payment.amount)) ? "refunded" : "partially_refunded" },
+      include: { refunds: { orderBy: { createdAt: "asc" } } },
+    });
+    const amountRefunded = roundMoney(toDecimal(invoice.amountRefunded).plus(amount));
+    const updatedInvoice = await tx.invoice.update({
+      where: { id: invoice.id },
+      data: { amountRefunded, settlementStatus: settlementStatusFor(invoice.total, invoice.amountSettled, amountRefunded), updatedAt: timestamp },
+    });
+    return { refund: await tx.paymentRefund.findUniqueOrThrow({ where: { id: saved.id } }), payment: updatedPayment, invoice: updatedInvoice, created: !existing, posted: true };
+  }, { maxWait: 10000, timeout: 20000 });
 }

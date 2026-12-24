@@ -12,6 +12,7 @@ import {
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { InvoiceSheet } from "../components/InvoiceSheet";
+import { PaymentPanel } from "../components/PaymentPanel";
 import { Page } from "../components/guards";
 import {
   Badge,
@@ -254,6 +255,10 @@ export default function InvoiceDetail() {
               </Card>
             ) : null}
           </div>
+        </div>
+
+        <div className="mt-4">
+          <PaymentPanel invoice={invoice} onChanged={data.refetch} />
         </div>
       </div>
     </Page>

@@ -27,6 +27,9 @@
     "test:e2e:week4": "node scripts/e2e-week4.mjs",
     "test:e2e:notifications": "node scripts/e2e-week4-notifications.mjs",
     "test:e2e:payments-ledger": "node scripts/e2e-payments-ledger.mjs",
+    "test:e2e:stripe-webhooks": "node scripts/e2e-stripe-webhooks.mjs",
+    "test:e2e:stripe-checkout-api": "node scripts/e2e-stripe-checkout-api.mjs",
+    "test:e2e:stripe-ui": "node scripts/e2e-stripe-ui.mjs",
     "screenshots": "node scripts/screenshots.mjs",
     "typecheck": "tsc -b --pretty false",
     "postinstall": "prisma generate"
@@ -42,6 +45,7 @@
     "jsonwebtoken": "^9.0.2",
     "pdf-lib": "^1.17.1",
     "rate-limit-redis": "^6.0.1",
+    "stripe": "^23.4.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {

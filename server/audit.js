@@ -41,6 +41,8 @@ const ACTIONS = {
   "payment.recorded": { label: "Payment recorded", category: "payment" },
   "payment.refunded": { label: "Payment refunded", category: "payment" },
   "payment.stripe_intent_created": { label: "Stripe payment intent created", category: "payment" },
+  "payment.stripe_checkout_created": { label: "Buyer Stripe Checkout created", category: "payment" },
+  "payment.reconciled": { label: "Stripe payment reconciled", category: "payment" },
   "payment.stripe_succeeded": { label: "Stripe payment verified", category: "payment" },
   "payment.stripe_failed": { label: "Stripe payment failed", category: "payment" },
   "payment.stripe_refunded": { label: "Stripe refund verified", category: "payment" },

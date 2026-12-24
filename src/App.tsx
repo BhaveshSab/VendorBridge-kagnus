@@ -26,6 +26,7 @@ const InvoiceDetail = lazy(() => import("./pages/InvoiceDetail"));
 const InvoicePrint = lazy(() => import("./pages/InvoicePrint"));
 const Reports = lazy(() => import("./pages/Reports"));
 const Activity = lazy(() => import("./pages/Activity"));
+const Ledger = lazy(() => import("./pages/Ledger"));
 const Profile = lazy(() => import("./pages/Profile"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
@@ -172,6 +173,14 @@ export default function App() {
               element={
                 <RequireRole roles={["admin", "procurement", "manager"]}>
                   <Activity />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="/ledger"
+              element={
+                <RequireRole roles={["admin", "procurement", "manager"]}>
+                  <Ledger />
                 </RequireRole>
               }
             />

@@ -10,7 +10,11 @@ RFQ → quotation → comparison workflow, the approval → purchase order → i
 server-rendered PDFs and transactional email, a Week 4 reporting suite with spend analytics,
 CSV exports and an append-only activity trail, and a per-user notification centre driven by the
 same events. Every reported figure is derived from issued purchase orders, so a report can never
-disagree with the documents it summarises.
+disagree with the documents it summarises. An append-only double-entry AP ledger adds manual bank
+settlement, refunds and reconciliation, plus buyer-initiated Stripe **test-mode hosted Checkout**
+whose verified webhooks post settlement without Connect or vendor payouts. See
+[`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md) for the accounting contract,
+configuration, verification evidence, and the remaining real-provider acceptance procedure.
 
 ---
 
@@ -19,7 +23,7 @@ disagree with the documents it summarises.
 | Layer | Choice |
 | --- | --- |
 | Front end | React 19, TypeScript, Vite 7, Tailwind CSS 4, React Router 7 (lazy-loaded routes), TanStack Query, Framer Motion, Lucide icons |
-| Back end | Node.js (ESM), Express 5, Zod validation, express-rate-limit, pdf-lib (server-rendered invoices), Resend email API |
+| Back end | Node.js (ESM), Express 5, Zod validation, express-rate-limit, pdf-lib (server-rendered invoices), Resend email API, Stripe SDK (test-mode hosted Checkout) |
 | Cache / counters | Upstash Redis through either its REST API (`UPSTASH_REDIS_REST_URL` + token) or a `rediss://` TCP URL |
 | Auth | bcrypt password hashing + signed JWT in an httpOnly cookie |
 | Database | PostgreSQL (managed instance) through Prisma ORM 6, schema in `prisma/schema.prisma` |
@@ -69,6 +73,10 @@ Other scripts:
 | `node scripts/e2e-week3.mjs` | 106-check Week 3 browser E2E suite (approval → PO → invoice, PDF, email) |
 | `node scripts/e2e-week4.mjs` | Week 4 QA harness: 80 HTTP/browser/database checks (notifications, audit, reports, CSV, PDF/email, roles) |
 | `npm run test:e2e:notifications` | 49-check notification lifecycle: every event (including rejection and cancellation), recipient, actor exclusion and per-user scope (app running) |
+| `npm run test:e2e:payments-ledger` | 87-check AP/ledger/refund/locking/trigger/RBAC suite, including keyless Checkout behavior |
+| `npm run test:e2e:stripe-checkout-api` | 40-check real-SDK/loopback Checkout API suite with deterministic webhook/admin races |
+| `npm run test:e2e:stripe-webhooks` | 54-check signed webhook, refund and reconciliation suite (fixture app running) |
+| `npm run test:e2e:stripe-ui` | 21-check real React role/Checkout/refund/reconciliation browser suite (`CHROME_PATH` required) |
 | `npm run db:cleanup-tests` | Remove only `@vendorbridge.test` accounts/vendors, `[smoke]` RFQs and their notifications created by the test suites |
 | `npm run screenshots` | Regenerate the screenshots in `docs/screenshots/` (needs the app running) |
 | `npm run typecheck` | TypeScript check |
@@ -319,18 +327,26 @@ for anything other than review.
   cooldown stops a dead endpoint from costing a timeout on every request. Redis is never a hard
   dependency, so a cache outage cannot turn the login page into a `500`.
 
+### 4.10 AP ledger and buyer Stripe Checkout
+
+- **Double-entry AP**: invoice issue, bank/Stripe settlement, and original-rail refunds post balanced immutable journals. Outstanding is `total − gross settled + refunded`; trial balance, open-item, AP, and per-rail reconciliation are independent checks. PostgreSQL triggers preserve append-only history and currency isolation.
+- **Hosted buyer payment**: admin/procurement can reserve an invoice payment and open Stripe hosted Checkout in test mode for USD/INR. No Connect account, destination charge, transfer, or vendor payout is created. Other currencies retain manual bank AP.
+- **Verified settlement only**: browser return URLs never post. Signed raw-body webhooks or admin server-side reconciliation settle through one idempotent ledger path. Durable event receipts, payload-bound idempotency keys, and invoice → payment row locks protect retries and stale responses.
+- **Role-scoped UI**: the invoice payment panel supports bank payment, hosted Checkout, refunds, and admin reconciliation; vendors receive sanitized read-only history, managers receive read-only staff ledger access, and vendors cannot open `/ledger`.
+- **Verification status**: 87 manual AP, 40 Checkout API, 54 signed-webhook, and 21 browser checks pass, alongside the legacy suites. Real Stripe hosted card entry remains pending; exact resume steps and required variables are in [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md).
+
 ---
 
 ## 5. Architecture
 
 ```
 src/                 React SPA
-  components/        AppLayout, guards, UI kit, vendor form, RFQ form, invoice sheet, charts
+  components/        AppLayout, guards, UI kit, vendor/RFQ forms, invoice sheet, PaymentPanel, charts
   context/           Auth and toast providers
   lib/               API client, types, formatting, RFQ helpers, hooks
   pages/             auth/, Dashboard, Vendors, Profile, RfqList/Create/Detail/Quotation(s)/Comparison,
                      Approvals, PurchaseOrders, PurchaseOrderDetail, Invoices, InvoiceDetail, InvoicePrint,
-                     Reports, Activity, NotFound
+                     Reports, Activity, Ledger, NotFound
 prisma/
   schema.prisma      PostgreSQL models, relations and indexes
   migrations/        committed SQL migrations (init, rate limits, RFQ quotations, Week 3 documents,
@@ -342,6 +358,8 @@ server/
   seed.js            demo users and vendors
   serializers.js     response shapes and role permissions
   money.js           server-side rounding and quotation money totals
+  ledger.js          double-entry AP posting, settlement/refunds, locking and serializers
+  stripe.js          test-only Stripe client, minor units, signatures and payload validation
   workflow.js        approval snapshots, document consistency checks, row locks, numbering
   services/reports.js  spend/supplier read models, period validation and CSV export
   pdf.js             pdf-lib invoice documents
@@ -351,13 +369,18 @@ server/
   rateLimit.js       Redis-first, database-backed rate limiter
   notify.js          event-driven notification writers, recipient rules and serializer
   routes/            auth.js, vendors.js, rfqs.js, dashboard.js, approvals.js, purchaseOrders.js,
-                     invoices.js, reports.js, activity.js, notifications.js
+                     invoices.js, payments.js, ledger.js, stripeWebhook.js, reports.js, activity.js, notifications.js
   index.js           Express app, security headers, SPA fallback
 scripts/
   smoke-test.mjs     end-to-end API test suite (Weeks 1–4, 227 checks)
   e2e-week2.mjs      Week 2 browser E2E suite (76 checks)
   e2e-week3.mjs      Week 3 browser E2E suite (106 checks: approval → PO → invoice, PDF, email)
   e2e-week4-notifications.mjs  49-check notification events, recipients and scope (cleans its chains)
+  e2e-payments-ledger.mjs      87-check manual AP/ledger/refund/trigger suite
+  e2e-stripe-checkout-api.mjs  40-check hosted Checkout API and race suite
+  e2e-stripe-webhooks.mjs      54-check signed webhook/refund/reconciliation suite
+  e2e-stripe-ui.mjs            21-check real React payment role/browser suite
+  lib/stripeFixtureServer.mjs  loopback-only Stripe API double (never mounted in the app)
   seed-week12-demo.mjs  idempotent demo data: RFQs, quotations, approvals, PO, invoice
   seed-week4-demo.mjs   four backdated procurement chains for the Week 4 reports and audit trail
   screenshots.mjs    screenshot capture for the submission pack
@@ -394,6 +417,13 @@ scripts/
 | `POST` | `/api/purchase-orders` | Admin, Procurement (approved request only; duplicate returns the existing PO) |
 | `POST` | `/api/purchase-orders/:id/cancel` | Admin, Procurement (no invoice yet) |
 | `GET` | `/api/invoices`, `/api/invoices/:id`, `/api/invoices/:id/pdf` | Staff: all; Vendor: own documents only |
+| `GET`, `POST` | `/api/invoices/:id/payments` | Staff read; Admin/Procurement record bank settlement; Vendor read is own + sanitized |
+| `POST` | `/api/invoices/:id/payments/stripe-checkout` | Admin/Procurement: reserve and create buyer hosted Checkout |
+| `GET` | `/api/payments/config`, `/api/payments`, `/api/payments/:id` | Signed-in config; staff payment reads; Vendor own sanitized read |
+| `POST` | `/api/payments/:id/refund` | Admin/Procurement: original-rail refund |
+| `POST` | `/api/payments/:id/reconcile` | Admin only: server-side Stripe retrieval/reconciliation |
+| `GET` | `/api/ledger/accounts`, `/api/ledger/journals`, `/api/ledger/trial-balance`, `/api/ledger/reconciliation` | Admin/Procurement/Manager |
+| `POST` | `/api/webhooks/stripe` | Raw-body Stripe signature verification; no browser session |
 | `GET` | `/api/reports/overview` | Admin, Procurement, Manager (spend KPIs, trend, categories, top suppliers) |
 | `GET` | `/api/reports/vendors` | Admin, Procurement, Manager (supplier performance) |
 | `GET` | `/api/reports/export` | Admin, Procurement, Manager (`type=spend|purchase-orders|invoices`, CSV) |
@@ -573,7 +603,7 @@ name contains `e2e`, and it deletes only the RFQs/quotations it created. Full re
 [`docs/WEEK2_E2E_VERIFICATION.md`](docs/WEEK2_E2E_VERIFICATION.md) with machine-readable results in
 `docs/verification/week2/results.json`.
 
-`scripts/e2e-week4.mjs` is the independent **Week 4 QA harness**: it drives the real HTTP API and a browser against a disposable loopback database, recomputes every reported figure from PostgreSQL, downloads the PDF and CSV files, inspects the mail outbox, and proves audit immutability by attempting a raw `UPDATE`/`DELETE`. Its notification section runs `scripts/e2e-week4-notifications.mjs`, which creates real RFQ → quotation → approval → PO → invoice chains plus a rejected approval and a cancelled RFQ, asserts every recipient and scope rule (including actor exclusion), and removes what it created. The notification harness records **49 passed, 0 failed**; its full output is saved as [`docs/verification/week4/notifications.txt`](docs/verification/week4/notifications.txt). The full archive in [`docs/verification/week4-e2e-results.json`](docs/verification/week4-e2e-results.json) was regenerated on a fresh disposable UTF-8 database and records **78 passed, 0 failed and 2 not implemented of 80 checks**. Both harnesses refuse to run unless the target is loopback with `e2e` in its name; `NOTIFY_E2E_ALLOW_REMOTE=1` exists only for an explicitly disposable remote database.
+`scripts/e2e-week4.mjs` is the independent **Week 4 QA harness**: it drives the real HTTP API and a browser against a disposable loopback database, recomputes every reported figure from PostgreSQL, downloads the PDF and CSV files, inspects the mail outbox, and proves audit immutability by attempting a raw `UPDATE`/`DELETE`. Its notification section runs `scripts/e2e-week4-notifications.mjs`, which creates real RFQ → quotation → approval → PO → invoice chains plus a rejected approval and a cancelled RFQ, asserts every recipient and scope rule (including actor exclusion), and removes what it created. The notification harness records **49 passed, 0 failed**; its full output is saved as [`docs/verification/week4/notifications.txt`](docs/verification/week4/notifications.txt). The final local rerun completed **80 passed, 0 failed and 0 not implemented of 80 checks**. The earlier machine-readable archive remains at [`docs/verification/week4-e2e-results.json`](docs/verification/week4-e2e-results.json); current AP/Stripe and legacy results are summarized in the payment guide. Both harnesses refuse to run unless the target is loopback with `e2e` in its name; `NOTIFY_E2E_ALLOW_REMOTE=1` exists only for an explicitly disposable remote database.
 
 `scripts/e2e-week3.mjs` is a **106-check browser suite** for the Week 3 flow: procurement requests
 approval in the UI, the manager approves, the PO is generated and opened, the invoice is generated,
@@ -586,6 +616,8 @@ invalid transitions get 409, and concurrent clicks produce exactly one document.
 [`docs/WEEK3_COMPLETION_REPORT.md`](docs/WEEK3_COMPLETION_REPORT.md).
 
 Front-end type-checking runs as part of `npm run build` (`tsc -b`).
+
+The AP/Stripe suites add **87 manual ledger**, **40 Checkout API**, **54 signed-webhook**, and **21 real-browser** checks. They cover refund-aware accounting, real PostgreSQL triggers, keyless behavior, role scope, payload-bound idempotency, signed live-mode rejection, concurrent reservation, and deterministic Checkout/webhook/admin races. The browser suite uses a loopback Stripe API double and intercepts hosted navigation; it is not real card verification. Commands, fixture setup, accounting rules, and the remaining real Stripe test-mode procedure are in [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md).
 
 ---
 
@@ -727,6 +759,7 @@ and short motion that respects `prefers-reduced-motion`.
 
 ## 11. Known limitations (documented honestly)
 
+- **Real Stripe acceptance is pending**: hosted Checkout is implemented and fixture-verified in test mode, but no real `sk_test_` hosted card click-through or real Stripe CLI/Dashboard webhook delivery has been performed. Real-provider card payment, signed delivery, refund, reconciliation, and deployed post-checks remain required. Stripe is test-only; Connect and vendor payouts are out of scope. Follow [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md#resume-with-real-stripe-test-mode).
 - **Email delivery**: password-reset links are dispatched through Resend when `RESEND_API_KEY` is
   set (sender configurable via `EMAIL_FROM`). Without a provider configured, development runs
   write the message to a local mail outbox (`.mail-outbox.jsonl`). Production must configure
@@ -798,7 +831,8 @@ and short motion that respects `prefers-reduced-motion`.
 | Per-user notifications (bell, unread count, mark-read) | ✅ implemented; 49-check lifecycle suite verifies event writers, recipients, rejection/cancellation rules and per-user scope |
 | Week 4 completion report | ✅ [docs/WEEK4_COMPLETION_REPORT.md](docs/WEEK4_COMPLETION_REPORT.md) |
 | Notification lifecycle evidence | ✅ [49-check output](docs/verification/week4/notifications.txt) — events, recipients, rejection/cancellation actor exclusion, scope and persistence |
-| Full Week 4 QA pack | ✅ [80-check results](docs/verification/week4-e2e-results.json), [CSV exports](docs/verification/week4/exports/), [screenshots](docs/screenshots/week4/) — 78 passed, 0 failed, 2 documented not-implemented contract gaps |
+| AP ledger and buyer hosted Checkout | ✅ Implemented and fixture-verified (87 AP + 40 Checkout API + 54 webhook + 21 browser checks); **real Stripe test-mode card acceptance pending** — [guide and resume steps](docs/PAYMENTS_LEDGER_STRIPE.md) |
+| Full Week 4 QA pack | ✅ Final local rerun: **80 passed, 0 failed, 0 not implemented**; [historical archive](docs/verification/week4-e2e-results.json), [CSV exports](docs/verification/week4/exports/) and [screenshots](docs/screenshots/week4/) |
 | Completion report | ✅ [docs/COMPLETION_REPORT.md](docs/COMPLETION_REPORT.md) — features, commands actually run, audit findings and limitations |
 | Working source code pushed to the assigned GitHub repository | ✅ [BhaveshSab/VendorBridge-kagnus](https://github.com/BhaveshSab/VendorBridge-kagnus), `main` |
 | Working deployed application | ✅ <https://vendor-bridge-kagnus.vercel.app> — deployment verified 21 Oct 2026 |

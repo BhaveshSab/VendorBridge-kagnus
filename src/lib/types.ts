@@ -351,6 +351,10 @@ export interface Invoice {
   taxAmount: string;
   shippingAmount: string;
   total: string;
+  settlementStatus?: string;
+  amountSettled?: string;
+  amountRefunded?: string;
+  amountOutstanding?: string;
   issueDate: string;
   dueDate: string | null;
   createdAt: string;
@@ -382,4 +386,132 @@ export interface InvoiceListResponse {
   page: number;
   pageSize: number;
   emailStatusCounts: Record<string, number>;
+}
+
+// ---------------------------------------------------------------------------
+// Accounts payable, buyer Checkout and derived ledger reads
+// ---------------------------------------------------------------------------
+
+export interface Settlement {
+  status: string;
+  currency: string;
+  total: string;
+  amountSettled: string;
+  amountRefunded: string;
+  outstanding: string;
+}
+
+export interface PaymentRefund {
+  id: number;
+  paymentId: number;
+  amount: string;
+  currency: string;
+  status: string;
+  reason: string | null;
+  createdAt: string;
+  idempotencyKey?: string;
+  journalEntryId?: number | null;
+  stripeRefundId?: string | null;
+  failureCode?: string | null;
+  failureMessage?: string | null;
+}
+
+export interface Payment {
+  id: number;
+  invoiceId: number;
+  amount: string;
+  currency: string;
+  method: "bank" | "stripe" | string;
+  status: string;
+  amountRefunded: string;
+  refundableAmount?: string;
+  reference: string | null;
+  paidAt: string | null;
+  createdAt: string;
+  refunds: PaymentRefund[];
+  idempotencyKey?: string;
+  failureCode?: string | null;
+  failureMessage?: string | null;
+  stripePaymentIntentId?: string | null;
+  stripeChargeId?: string | null;
+  invoice?: { id: number; number: string; vendor?: { id: number; name: string } };
+}
+
+export interface InvoicePaymentsResponse {
+  invoice: { id: number; number: string };
+  settlement: Settlement;
+  items: Payment[];
+}
+
+export interface StripeConfig {
+  stripeEnabled: boolean;
+  checkoutEnabled?: boolean;
+  publishableKey: string | null;
+  currencies: string[];
+  mode: "test" | "disabled" | "live_disabled" | string;
+  flow?: "buyer_checkout" | string;
+}
+
+export interface StripeCheckoutResponse {
+  payment: Payment;
+  settlement: Settlement;
+  checkoutUrl: string;
+  checkoutSessionId: string;
+  created: boolean;
+  idempotentReplay: boolean;
+  message: string;
+}
+
+export interface LedgerAccount {
+  id: number;
+  code: string;
+  name: string;
+  type: string;
+  currency: string;
+  balance: string;
+  debit?: string;
+  credit?: string;
+}
+
+export interface LedgerAccountsResponse {
+  items: LedgerAccount[];
+  derivedFrom?: string;
+}
+
+export interface TrialBalanceRow {
+  currency: string;
+  debit: string;
+  credit: string;
+  difference: string;
+  balanced: boolean;
+}
+
+export interface TrialBalanceResponse {
+  items: unknown[];
+  currencies: TrialBalanceRow[];
+  balanced: boolean;
+  derivedFrom: string;
+}
+
+export interface ReconciliationRow {
+  currency: string;
+  invoiceCount: number;
+  invoiceTotal: string;
+  amountSettled: string;
+  amountRefunded: string;
+  outstanding: string;
+  apLedgerBalance: string;
+  expectedApMovement: string;
+  apVariance: string;
+  openItemVariance: string;
+  openItemsAgree: boolean;
+  reconciled: boolean;
+  rails: { accountCode: string; method: string; actualBalance: string; expectedBalance: string; variance: string; reconciled: boolean }[];
+}
+
+export interface ReconciliationResponse {
+  items: ReconciliationRow[];
+  reconciled: boolean;
+  openItemsAgree: boolean;
+  stripe: { enabled: boolean; events: { total: number; processed: number; failed: number; pending: number } };
 }
