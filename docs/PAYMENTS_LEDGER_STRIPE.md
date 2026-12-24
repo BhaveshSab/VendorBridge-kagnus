@@ -4,9 +4,28 @@
 
 The AP ledger, manual bank settlement, refunds, reconciliation, role-scoped UI, and buyer-initiated **Stripe test-mode hosted Checkout** are implemented. Automated verification uses PostgreSQL, the real Stripe SDK, signed webhooks, a loopback Stripe API double, and a real React browser.
 
-Real-provider acceptance is separate from fixture verification. Use [Resume with real Stripe test mode](#resume-with-real-stripe-test-mode) as the reproducible runbook and record the deployment, test amounts, hosted-card result, signed event receipts, refund, reconciliation, and ledger evidence for each run. The loopback fixture is not a Stripe emulator and must never be represented as real Stripe verification.
+Real-provider acceptance is separate from fixture verification. The current Production run is recorded in [Completed Production acceptance](#completed-production-acceptance); use [Resume with real Stripe test mode](#resume-with-real-stripe-test-mode) as the reproducible runbook for future runs. The loopback fixture is not a Stripe emulator and must never be represented as real Stripe verification.
 
 Stripe Connect, destination charges, transfers, VendorBridge-to-vendor payouts, and vendor onboarding are deliberately **not** part of this flow. The buyer pays the vendor invoice on Stripe hosted Checkout; VendorBridge records the resulting settlement in its own AP ledger.
+
+## Completed Production acceptance
+
+The current Production deployment at <https://vendor-bridge-kagnus.vercel.app> passed real **Stripe test-mode** hosted-card acceptance. This was a real provider run, not the loopback fixture suite.
+
+| Evidence | Recorded result |
+| --- | --- |
+| Deployment | Hotfix commit `4f5a9c0f38e098a7db16ab1ba601fc44b458aaa5`; deployment `dpl_4RVMxcV9jnPX7Fe1pNQVvRdkFZxY` is **READY/PROMOTED** with the Production alias assigned. Original commits `dc02889` and `bc1c8a2` are unchanged. |
+| Hosted payment | `INV-0001`, invoice ID `1`, payment ID `2`: **100.00 INR** paid on `checkout.stripe.com` using Stripe's official `4242` test card. Checkout Session `cs_test_a0wsmI0gHn1TDtp1lLYeCZgFMZ5tbdbQc4Ey4ptll7xXD1MUf1c1GZ1tTj`; PaymentIntent `pi_3UqG3QPTKXAv7Bfw1I8lok55`; Charge `ch_3UqG3QPTKXAv7Bfw15z4fTs4`. |
+| Refund | One **10.00 INR** refund, Stripe refund `re_3UqG3QPTKXAv7Bfw13rN25jf`, recorded as `succeeded`; payment ID `2` is `partially_refunded`. |
+| Signed application receipts | Before the reviewer resent the existing failed Dashboard event: **9 total / 8 processed / 1 failed / 0 pending**. Final read-only verification: **9 total / 9 processed / 0 failed / 0 pending**. |
+| Settlement and reversal | Gross settled **100.00 INR**, refunded **10.00 INR**, net settled **90.00 INR**, outstanding **494470.00 INR**. Exactly one balanced settlement journal (`6`) and one linked reversal journal (`7`, `reversalOfId: 6`) exist. |
+| Idempotency | Admin reconciliation returned `created:false`; replay with the original refund idempotency key returned `created:false`; the webhook resend created no additional refund, journal, or balance change. |
+| Reconciliation | INR AP, open items, bank and Stripe payment rails, global reconciliation, and trial balance all pass with zero variance. |
+| Production UI | The invoice displays the ₹100 payment, ₹10 succeeded refund, `partially refunded` status, and ₹4,94,470 outstanding. The ledger displays enabled test Checkout and **9 processed / 0 failed / 0 pending**; no browser runtime errors were reported. |
+
+The earlier ₹10 Checkout attempt is payment ID `1`, a **failed and unsettled** history row: Stripe rejected it because its converted value was below the provider minimum. It was not retried and caused no settlement or journal movement. The successful ₹100 card submission was not repeated. Final verification was read-only and did not create another payment, refund, idempotency key, endpoint, push, or deployment.
+
+The hotfix accepts real-shaped Stripe Refund objects by validating the original PaymentIntent (or the verified top-level webhook event mode) instead of requiring a nonexistent `refund.livemode` field. Explicit live-mode refund objects and signed live-mode events remain rejected.
 
 ## Accounting contract
 

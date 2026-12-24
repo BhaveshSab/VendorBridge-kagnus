@@ -14,7 +14,7 @@ disagree with the documents it summarises. An append-only double-entry AP ledger
 settlement, refunds and reconciliation, plus buyer-initiated Stripe **test-mode hosted Checkout**
 whose verified webhooks post settlement without Connect or vendor payouts. See
 [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md) for the accounting contract,
-configuration, verification evidence, and the remaining real-provider acceptance procedure.
+configuration, automated and real-provider verification evidence, and the reproducible acceptance runbook.
 
 ---
 
@@ -333,11 +333,43 @@ for anything other than review.
 - **Hosted buyer payment**: admin/procurement can reserve an invoice payment and open Stripe hosted Checkout in test mode for USD/INR. No Connect account, destination charge, transfer, or vendor payout is created. Other currencies retain manual bank AP.
 - **Verified settlement only**: browser return URLs never post. Signed raw-body webhooks or admin server-side reconciliation settle through one idempotent ledger path. Durable event receipts, payload-bound idempotency keys, and invoice → payment row locks protect retries and stale responses.
 - **Role-scoped UI**: the invoice payment panel supports bank payment, hosted Checkout, refunds, and admin reconciliation; vendors receive sanitized read-only history, managers receive read-only staff ledger access, and vendors cannot open `/ledger`.
-- **Verification status**: 87 manual AP, 40 Checkout API, 54 signed-webhook, and 21 browser checks pass, alongside the legacy suites. Real Stripe hosted card entry remains pending; exact resume steps and required variables are in [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md).
+- **Verification status**: post-hotfix local suites pass **87/87 manual AP, 41/41 Checkout API, 54/54 signed-webhook, and 21/21 browser checks**, alongside typecheck and the production build. Real Production Stripe **test-mode** acceptance also passes: a genuine ₹100 hosted-card payment and one ₹10 refund are recorded, all **9 webhook events are processed (0 failed / 0 pending)**, admin reconciliation and same-key replay create no duplicates, and AP/open-item/payment-rail/trial-balance checks pass. See the [acceptance evidence](docs/PAYMENTS_LEDGER_STRIPE.md#completed-production-acceptance) and [reproducible runbook](docs/PAYMENTS_LEDGER_STRIPE.md#resume-with-real-stripe-test-mode).
 
 ---
 
 ## 5. Architecture
+
+### System context and runtime topology
+
+```text
+React SPA ── HTTPS /api requests ──▶ Vercel / Express API (stateless)
+React SPA ◀── JSON responses ────── Vercel / Express API
+     │                                   │  ├─ Prisma ───────▶ PostgreSQL (Neon)
+     │                                   │  ├─ Stripe SDK ───▶ Stripe test API
+     │                                   │  ├─ optional ─────▶ Upstash Redis
+     │                                   │  └─ Resend ───────▶ email provider/outbox
+     │                                   │
+     └──── hosted Checkout URL ────────▶ checkout.stripe.com (Stripe test mode)
+                                             │
+                                             │ signed raw-body
+                                             │ POST /api/webhooks/stripe
+                                             └────────────────▶ Vercel / Express API
+```
+
+The API applies Zod validation and server-side role guards, uses Prisma transactions for
+writes, and returns role-scoped serializers. Redis is a fail-open cache/rate-limit layer;
+PostgreSQL remains authoritative.
+
+The browser never posts a settlement. Stripe hosted Checkout collects the card; only a
+**signature-verified webhook** or an **authenticated admin server-side reconciliation** can
+change payment and ledger state. PostgreSQL is the durable source of truth, account balances
+are derived from immutable journal lines, and Redis is an optional fail-open cache/counter
+layer rather than a second source of truth. The deployment serves the Vite build and exposes
+Express through `api/index.js`; migrations run during the Vercel build. Stripe is deliberately
+limited to buyer Checkout in **test mode**—there is no Connect account, destination charge,
+transfer, or vendor payout.
+
+### Repository map
 
 ```
 src/                 React SPA
@@ -350,7 +382,8 @@ src/                 React SPA
 prisma/
   schema.prisma      PostgreSQL models, relations and indexes
   migrations/        committed SQL migrations (init, rate limits, RFQ quotations, Week 3 documents,
-                     append-only quotation revisions, Week 4 audit log, notifications, cascade reconciliation)
+                     append-only quotation revisions, Week 4 audit log, notifications, cascade reconciliation,
+                     AP double-entry ledger, Stripe payments/Checkout/webhook receipts)
 server/
   auth.js            password hashing, JWT, guards, validation error mapping
   db.js              shared Prisma Client, sequences and user mapping
@@ -490,6 +523,12 @@ development-only fixtures and must never be loaded into production.
 | `InvoiceEvent` | `invoice_events` | Timeline for generation and each email attempt |
 | `AuditLog` | `audit_logs` | Append-only activity trail: actor snapshot, action, record, summary, metadata, IP, user agent |
 | `Notification` | `notifications` | Per-user in-app notification: type, title, body, linked entity, read timestamp |
+| `Account` | `accounts` | Currency-scoped AP, bank/cash, and Stripe-clearing accounts; balances are derived from journal lines |
+| `Payment` | `payments` | Invoice payment reservation/settlement, method/status, refundable total, provider IDs, and unique idempotency key |
+| `PaymentRefund` | `payment_refunds` | Original-rail refund status/amount, unique provider refund and idempotency keys, and linked reversal journal |
+| `JournalEntry` | `journal_entries` | Append-only balanced posting with unique source key, currency, invoice/payment links, and optional reversal link |
+| `JournalLine` | `journal_lines` | Immutable debit/credit line used to derive account, trial-balance, and reconciliation totals |
+| `StripeEvent` | `stripe_events` | Durable webhook receipt keyed by Stripe event ID, with processing/processed/failed state and payment link |
 
 `Vendor` has two relations to `User`: the vendor's own account (`user_id`) and the staff member
 who created the record (`created_by`), both `ON DELETE SET NULL`.
@@ -512,7 +551,13 @@ delete guards that make vendor pricing physically append-only. Week 4 adds
 `20261021120000_add_audit_log` (the trail plus `UPDATE`/`DELETE` guard triggers), removes the audit
 actor foreign key so append-only rows cannot block account deletion, and reconciles the quotation
 foreign keys with the schema (`ON DELETE CASCADE`) so deleting an RFQ or vendor can still remove
-its bids. `npm run seed` inserts the demo fixture
+its bids. The AP/Stripe migrations then add `20261218120000_add_ap_double_entry_ledger`
+(accounts, payments, immutable journals/lines, payment refunds, and accounting guards),
+`20261218130000_add_stripe_payment_processing` (PaymentIntent/refund provider IDs and durable
+Stripe event receipts), `20261218140000_add_stripe_checkout_sessions` (hosted Checkout session
+state), and `20261218150000_allow_stripe_checkout_states` (the supported Checkout payment states). The
+current Production migration check reported all 15 migrations with the schema up to date.
+`npm run seed` inserts the demo fixture
 only into a development database with no users or vendors. It never overwrites existing records.
 A destructive reseed is blocked unless `ALLOW_DESTRUCTIVE_SEED=true` is explicitly set, and is
 never permitted when `NODE_ENV=production`.
@@ -617,7 +662,28 @@ invalid transitions get 409, and concurrent clicks produce exactly one document.
 
 Front-end type-checking runs as part of `npm run build` (`tsc -b`).
 
-The AP/Stripe suites add **87 manual ledger**, **40 Checkout API**, **54 signed-webhook**, and **21 real-browser** checks. They cover refund-aware accounting, real PostgreSQL triggers, keyless behavior, role scope, payload-bound idempotency, signed live-mode rejection, concurrent reservation, and deterministic Checkout/webhook/admin races. The browser suite uses a loopback Stripe API double and intercepts hosted navigation; it is not real card verification. Commands, fixture setup, accounting rules, and the remaining real Stripe test-mode procedure are in [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md).
+The AP/Stripe suites add **87 manual ledger**, **41 Checkout API**, **54 signed-webhook**, and **21 real-browser** checks. They cover refund-aware accounting, real PostgreSQL triggers, keyless behavior, role scope, payload-bound idempotency, signed live-mode rejection, concurrent reservation, and deterministic Checkout/webhook/admin races. The browser suite uses a loopback Stripe API double and intercepts hosted navigation; it is not real card verification. Commands, fixture setup, accounting rules, and the real Stripe test-mode runbook are in [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md).
+
+### Completed Production Stripe acceptance
+
+The current Production deployment also passed **real Stripe test-mode** acceptance; these results are separate from the loopback fixtures above.
+
+| Evidence | Verified result |
+| --- | --- |
+| Hosted payment | `INV-0001`, payment ID `2`: **₹100.00 INR** paid on `checkout.stripe.com` with Stripe's official `4242` test card; provider PaymentIntent and Charge IDs were recorded. |
+| Partial refund | **₹10.00 INR** succeeded; Stripe refund `re_3UqG3QPTKXAv7Bfw13rN25jf`; payment is `partially_refunded`. |
+| Signed event receipts | **9 total / 9 processed / 0 failed / 0 pending** after the existing failed event was resent from Stripe Dashboard. |
+| Ledger | Gross settled **₹100.00**, refunded **₹10.00**, net settled **₹90.00**, outstanding **₹4,94,470.00**; exactly one balanced settlement journal and one linked reversal journal. |
+| Idempotency | Admin reconciliation and the same-key refund replay both returned `created:false`; the webhook resend created no additional journal or balance change. |
+| Reconciliation and UI | INR AP, open items, bank/Stripe rails, global reconciliation and trial balance pass; the Production invoice and ledger display the same values with no browser runtime errors. |
+
+The accepted hotfix is commit `4f5a9c0f38e098a7db16ab1ba601fc44b458aaa5`, deployed as
+`dpl_4RVMxcV9jnPX7Fe1pNQVvRdkFZxY` (**READY/PROMOTED**). The original commits `dc02889` and
+`bc1c8a2` remain unchanged. An earlier ₹10 Checkout attempt remains a failed, unsettled
+history row because Stripe rejected its below-minimum amount; it was not retried and caused no
+ledger movement. Final acceptance verification was read-only: it did not create another card
+payment, refund, key, endpoint, push, or deployment. See the
+[detailed acceptance record](docs/PAYMENTS_LEDGER_STRIPE.md#completed-production-acceptance).
 
 ---
 
@@ -625,6 +691,18 @@ The AP/Stripe suites add **87 manual ledger**, **40 Checkout API**, **54 signed-
 
 What is actually implemented, and where to read it. Every claim below points at
 a file in this repository.
+
+### System-design invariants
+
+| Concern | Design decision | Result |
+| --- | --- | --- |
+| Request boundary | React calls same-origin `/api`; Express validates with Zod and enforces `requireAuth`/`requireRole` on the server | Hidden buttons are not the security boundary; vendor data remains scoped on every query |
+| Durable state | PostgreSQL/Prisma is the system of record; serverless API instances hold no authoritative in-memory payment or document state | Restarts and multiple invocations do not change the accounting result |
+| Provider boundary | Stripe secret stays on the server; hosted Checkout collects the card; signed raw-body webhooks or admin retrieval are the only Stripe settlement inputs | Browser returns and unsigned requests cannot create ledger entries |
+| Write consistency | Business invariants use transactions, canonical row-lock order, unique keys, and conditional updates | Concurrent clicks/retries return the existing result or a conflict instead of duplicate documents/payments |
+| Accounting history | Journals and audit records are append-only; balances and reconciliation are derived reads | History cannot be silently rewritten to make a report agree |
+| Optional infrastructure | Redis cache/rate-limit state fails open to PostgreSQL/direct reads; email has a development outbox | A cache or email outage does not fabricate data or disable the core procurement flow |
+| Deployment | Vite static assets + one Express serverless entry point; Prisma migrations run at build time | The same repository artifact serves the SPA and API, with database schema changes explicit and reviewable |
 
 ### Concurrency and data integrity
 
@@ -640,10 +718,10 @@ a file in this repository.
 | Audit rows altered or deleted | Database triggers reject every `UPDATE` and `DELETE` on `audit_logs`; the actor's name/email/role are copied into the row so history survives account deletion | `prisma/migrations/20261021120000_add_audit_log/`, `server/audit.js` |
 | Late quotations | A `BEFORE INSERT` trigger compares the deadline against the database clock (`clock_timestamp()`), so a client clock cannot extend it | `prisma/migrations/20261020150000_append_only_quotation_revisions/` |
 
-The database also carries **8 triggers** (consistency checks on approval, PO and
-invoice rows; the quotation deadline guard; delete guards on quotations and
-quotation items; the two audit guards) and **24 CHECK constraints** (9 named
-plus 15 inline in the table definitions) — see `prisma/migrations/`.
+The database also carries consistency triggers for approval, PO and invoice rows;
+quotation deadline/delete guards; audit append-only guards; and AP/payment/journal
+currency, consistency, and append-only guards. CHECK constraints protect money, status,
+and currency invariants — see `prisma/migrations/` for the authoritative definitions.
 
 ### Money
 
@@ -652,6 +730,93 @@ plus 15 inline in the table definitions) — see `prisma/migrations/`.
 | Fixed-point `DECIMAL`, rounded half-up to 2 decimals on the server | `server/money.js` (`roundMoney`) |
 | `lineTotal = round(unitPrice × quantity, 2)`, `subtotal = Σ lineTotal`, `tax = round(subtotal × tax% / 100, 2)`, `total = subtotal + tax + shipping` | `server/money.js` (`computeQuotationTotals`, `lineTotalFor`) |
 | The client supplies only unit prices, a tax percentage and a shipping amount; every derived figure is computed server-side | `server/routes/rfqs.js`, `server/money.js` |
+
+### Payment, webhook and ledger algorithms
+
+#### 1. Checkout reservation and verified settlement
+
+The payment path is a check-then-write transaction, not a browser callback:
+
+1. **Validate and reserve.** Admin/Procurement supplies an amount and idempotency key. The server checks the role, issued invoice, USD/INR currency, test configuration, and positive amount. Inside a PostgreSQL transaction it locks the invoice with `SELECT ... FOR UPDATE`, re-reads the totals, and computes:
+
+   ```text
+   available = outstanding(invoice) − Σ pending/processing payment reservations
+   require amount ≤ available
+   ```
+
+   A new pending payment is inserted only after that check. The unique payment idempotency key makes an exact replay return the existing reservation; reuse for a different invoice, method, or amount returns `409 idempotency_key_conflict` (`server/routes/payments.js`, `server/ledger.js`).
+
+2. **Create or retrieve hosted Checkout outside the database transaction.** The server uses a Stripe idempotency key derived from the VendorBridge key, attaches invoice/payment metadata, and validates the returned session's amount, currency, mode, and ownership. It then reacquires the same **invoice → payment** lock order before attaching provider IDs. This final locked re-read prevents a slow Checkout response from overwriting a webhook that settled the payment while the network call was in flight.
+
+3. **Treat browser returns as display-only.** Success/cancel URLs never post to the ledger. A signed webhook or authenticated admin retrieval must validate the Checkout Session/PaymentIntent against the stored payment, invoice, amount, currency, and `livemode === false`.
+
+4. **Settle exactly once.** `recordStripeSettlement` reacquires the invoice → payment locks, revalidates the intent, and returns the original journal if one already exists. Otherwise it posts source key `payment:{paymentId}:settlement` and updates the payment and invoice in the same transaction. The conceptual invariant is:
+
+   ```text
+   lock invoice; lock payment; re-read current state
+   if a settlement journal exists: return it with created=false
+   otherwise: post balanced Dr AP / Cr Stripe clearing
+              update payment + invoice atomically
+   ```
+
+   Provider network calls are not held inside the database transaction; all state revalidation and posting are (`server/ledger.js`, `server/routes/payments.js`, `server/routes/stripeWebhook.js`).
+
+#### 2. Durable webhook receipt algorithm
+
+`POST /api/webhooks/stripe` is mounted with the raw body before JSON parsing, cookies, authentication, or CORS. Its receipt state machine is:
+
+```text
+raw bytes + Stripe-Signature
+  → constructEvent(signature, webhook secret)
+  → require event.livemode === false
+  → insert StripeEvent(id, type, processing)       // id is the primary key
+       ├─ already processed: acknowledge as duplicate
+       ├─ freshly processing (<30 s): return 409 retry
+       └─ new or stale claim: process the event
+  → validate event object against the stored payment/invoice
+  → call the shared settlement/refund posting path
+  → mark the receipt processed only after the ledger work commits
+  → on error, save a failed receipt and return an error for retry handling
+```
+
+Exact replays therefore do not post twice, and a fresh concurrent claim is not acknowledged before its ledger commit. Event/object ownership checks and the invoice → payment locks also prevent stale unpaid/expired callbacks from rewriting a newer settled state (`server/routes/stripeWebhook.js`, `server/stripe.js`).
+
+#### 3. Refund and reversal algorithm
+
+- For a **new admin refund**, the server retrieves and validates the original PaymentIntent before calling Stripe. Current Stripe Refund objects do not expose `livemode`, so the original intent supplies the test-mode proof; an explicit refund mode, when present, still overrides that default and live mode is rejected.
+- For a **signed refund webhook**, the already-verified top-level `event.livemode` is the default when the refund object omits its own mode. The refund's PaymentIntent, currency, amount, provider refund ID, and VendorBridge idempotency key must match the stored payment. Reusing a key for different payment data conflicts before another provider call.
+- Under the same invoice → payment locks, only a `succeeded` refund changes balances; pending/failed refunds do not post a reversal. A successful refund uses source key `refund:{refundId}`, links `reversalOfId` to the original settlement, and posts **Dr Stripe clearing / Cr AP** while updating payment and invoice totals atomically.
+- Exact admin/same-key replays return the existing refund with `created:false`; an already-processed webhook event is acknowledged as a duplicate. None creates a second provider refund or journal (`server/ledger.js` (`recordStripeRefund`), `server/routes/stripeWebhook.js`).
+
+#### 4. Accounting and independent reconciliation
+
+All calculations use fixed-point decimal amounts and are isolated by currency. Gross settled is not reduced when a refund is recorded:
+
+```text
+net settled  = gross settled − refunded
+outstanding  = invoice total − gross settled + refunded
+             = invoice total − net settled
+
+settlement status:
+  net ≤ 0                         → unpaid
+  net ≥ invoice total (total > 0) → paid
+  otherwise                       → partially_paid
+
+AP credit balance                 = outstanding
+original rail debit − credit      = refunded − settled
+```
+
+| Business event | Debit | Credit |
+| --- | --- | --- |
+| Issue invoice | Expense / input tax, as applicable | Accounts payable |
+| Bank settlement | AP | Original bank/cash rail |
+| Stripe settlement | AP | Stripe clearing |
+| Bank refund | Original bank/cash rail | AP |
+| Stripe refund | Stripe clearing | AP |
+
+`postJournalEntry` takes a transaction-scoped advisory lock on `journal:{sourceKey}`, rechecks the unique posting key, requires at least two lines with exactly one positive debit or credit per line, and requires total debits to equal total credits. PostgreSQL constraints/triggers preserve currency agreement and append-only history; account balances are derived from `journal_lines`, not a mutable balance column (`server/ledger.js`, `prisma/schema.prisma`).
+
+A net-zero trial balance alone is not accepted as proof. `/api/ledger/reconciliation` independently recomputes invoice open items, AP movement, and each original payment rail from stored payments and journal lines, then reports their variances. `/api/ledger/trial-balance` separately sums debits and credits per currency (`server/routes/ledger.js`).
 
 ### Security algorithms
 
@@ -682,8 +847,9 @@ plus 15 inline in the table definitions) — see `prisma/migrations/`.
 No custom graph, ranking, scheduling or ML algorithm is implemented. The
 interesting part is the system design: database-enforced invariants, row locks
 around check-then-write, immutable snapshots that block silent changes, idempotent
-document generation, and a cache/rate-limit layer that fails open instead of
-taking the API down.
+document generation and payment/webhook posting, refund-aware double-entry
+reconciliation, and a cache/rate-limit layer that fails open instead of taking the
+API down.
 
 ---
 
@@ -759,7 +925,7 @@ and short motion that respects `prefers-reduced-motion`.
 
 ## 11. Known limitations (documented honestly)
 
-- **Real Stripe acceptance is pending**: hosted Checkout is implemented and fixture-verified in test mode, but no real `sk_test_` hosted card click-through or real Stripe CLI/Dashboard webhook delivery has been performed. Real-provider card payment, signed delivery, refund, reconciliation, and deployed post-checks remain required. Stripe is test-only; Connect and vendor payouts are out of scope. Follow [`docs/PAYMENTS_LEDGER_STRIPE.md`](docs/PAYMENTS_LEDGER_STRIPE.md#resume-with-real-stripe-test-mode).
+- **Stripe scope**: real Production **test-mode** hosted-card payment, signed webhook delivery, partial refund, idempotent replay, and ledger reconciliation have passed; see the [acceptance record](docs/PAYMENTS_LEDGER_STRIPE.md#completed-production-acceptance). Stripe remains test-only (`sk_live_` and live events are rejected), and Connect, destination charges, transfers, and vendor payouts are out of scope. The earlier ₹10 Checkout attempt remains a failed, unsettled history row because Stripe rejected its below-minimum amount; it was not retried and caused no ledger movement.
 - **Email delivery**: password-reset links are dispatched through Resend when `RESEND_API_KEY` is
   set (sender configurable via `EMAIL_FROM`). Without a provider configured, development runs
   write the message to a local mail outbox (`.mail-outbox.jsonl`). Production must configure
@@ -831,11 +997,11 @@ and short motion that respects `prefers-reduced-motion`.
 | Per-user notifications (bell, unread count, mark-read) | ✅ implemented; 49-check lifecycle suite verifies event writers, recipients, rejection/cancellation rules and per-user scope |
 | Week 4 completion report | ✅ [docs/WEEK4_COMPLETION_REPORT.md](docs/WEEK4_COMPLETION_REPORT.md) |
 | Notification lifecycle evidence | ✅ [49-check output](docs/verification/week4/notifications.txt) — events, recipients, rejection/cancellation actor exclusion, scope and persistence |
-| AP ledger and buyer hosted Checkout | ✅ Implemented and fixture-verified (87 AP + 40 Checkout API + 54 webhook + 21 browser checks); **real Stripe test-mode card acceptance pending** — [guide and resume steps](docs/PAYMENTS_LEDGER_STRIPE.md) |
+| AP ledger and buyer hosted Checkout | ✅ Implemented and verified (87 AP + 41 Checkout API + 54 webhook + 21 browser checks); **real Production Stripe test-mode payment/refund/webhook/ledger acceptance passed** — [guide and acceptance evidence](docs/PAYMENTS_LEDGER_STRIPE.md#completed-production-acceptance) |
 | Full Week 4 QA pack | ✅ Final local rerun: **80 passed, 0 failed, 0 not implemented**; [historical archive](docs/verification/week4-e2e-results.json), [CSV exports](docs/verification/week4/exports/) and [screenshots](docs/screenshots/week4/) |
 | Completion report | ✅ [docs/COMPLETION_REPORT.md](docs/COMPLETION_REPORT.md) — features, commands actually run, audit findings and limitations |
 | Working source code pushed to the assigned GitHub repository | ✅ [BhaveshSab/VendorBridge-kagnus](https://github.com/BhaveshSab/VendorBridge-kagnus), `main` |
-| Working deployed application | ✅ <https://vendor-bridge-kagnus.vercel.app> — deployment verified 21 Oct 2026 |
+| Working deployed application | ✅ <https://vendor-bridge-kagnus.vercel.app> — current Stripe hotfix deployment `dpl_4RVMxcV9jnPX7Fe1pNQVvRdkFZxY` is READY/PROMOTED; health, database, reconciliation, and Production UI verified |
 | PostgreSQL + Prisma ORM instead of a local database file | ✅ PostgreSQL schema; 227 API checks pass against it |
 
 ### Getting the code
