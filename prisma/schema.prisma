@@ -301,38 +301,45 @@ model PurchaseOrderItem {
 }
 
 model Invoice {
-  id              Int            @id @default(autoincrement())
-  number          String         @unique
-  purchaseOrderId Int            @unique @map("purchase_order_id")
-  rfqId           Int            @map("rfq_id")
-  vendorId        Int            @map("vendor_id")
-  createdBy       Int            @map("created_by")
-  currency        String
-  taxPercent      Decimal        @map("tax_percent") @db.Decimal(5, 2)
-  subtotal        Decimal        @db.Decimal(14, 2)
-  taxAmount       Decimal        @map("tax_amount") @db.Decimal(14, 2)
-  shippingAmount  Decimal        @map("shipping_amount") @db.Decimal(14, 2)
-  total           Decimal        @db.Decimal(14, 2)
-  status          String         @default("issued")
-  issueDate       DateTime       @map("issue_date")
-  dueDate         DateTime?      @map("due_date")
-  emailStatus     String         @default("not_sent") @map("email_status")
-  emailProvider   String?        @map("email_provider")
-  emailSentAt     DateTime?      @map("email_sent_at")
-  emailAttempts   Int            @default(0) @map("email_attempts")
-  emailError      String?        @map("email_error")
-  createdAt       DateTime       @map("created_at")
-  updatedAt       DateTime       @map("updated_at")
-  purchaseOrder   PurchaseOrder  @relation(fields: [purchaseOrderId], references: [id], onDelete: Restrict)
-  rfq             Rfq            @relation(fields: [rfqId], references: [id], onDelete: Restrict)
-  vendor          Vendor         @relation(fields: [vendorId], references: [id], onDelete: Restrict)
-  creator         User           @relation("InvoiceCreator", fields: [createdBy], references: [id], onDelete: Restrict)
-  items           InvoiceItem[]
-  events          InvoiceEvent[]
+  id               Int             @id @default(autoincrement())
+  number           String          @unique
+  purchaseOrderId  Int             @unique @map("purchase_order_id")
+  rfqId            Int             @map("rfq_id")
+  vendorId         Int             @map("vendor_id")
+  createdBy        Int             @map("created_by")
+  currency         String
+  taxPercent       Decimal         @map("tax_percent") @db.Decimal(5, 2)
+  subtotal         Decimal         @db.Decimal(14, 2)
+  taxAmount        Decimal         @map("tax_amount") @db.Decimal(14, 2)
+  shippingAmount   Decimal         @map("shipping_amount") @db.Decimal(14, 2)
+  total            Decimal         @db.Decimal(14, 2)
+  status           String          @default("issued")
+  issueDate        DateTime        @map("issue_date")
+  dueDate          DateTime?       @map("due_date")
+  emailStatus      String          @default("not_sent") @map("email_status")
+  emailProvider    String?         @map("email_provider")
+  emailSentAt      DateTime?       @map("email_sent_at")
+  emailAttempts    Int             @default(0) @map("email_attempts")
+  emailError       String?         @map("email_error")
+  settlementStatus String          @default("unpaid") @map("settlement_status")
+  amountSettled    Decimal         @default(0) @map("amount_settled") @db.Decimal(14, 2)
+  amountRefunded   Decimal         @default(0) @map("amount_refunded") @db.Decimal(14, 2)
+  createdAt        DateTime        @map("created_at")
+  updatedAt        DateTime        @map("updated_at")
+  purchaseOrder    PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id], onDelete: Restrict)
+  rfq              Rfq             @relation(fields: [rfqId], references: [id], onDelete: Restrict)
+  vendor           Vendor          @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+  creator          User            @relation("InvoiceCreator", fields: [createdBy], references: [id], onDelete: Restrict)
+  items            InvoiceItem[]
+  events           InvoiceEvent[]
+  payments         Payment[]
+  refunds          PaymentRefund[]
+  journalEntries   JournalEntry[]
 
   @@index([vendorId])
   @@index([status])
   @@index([emailStatus])
+  @@index([settlementStatus])
   @@map("invoices")
 }
 
@@ -364,6 +371,119 @@ model InvoiceEvent {
 
   @@index([invoiceId])
   @@map("invoice_events")
+}
+
+// ---------------------------------------------------------------------------
+// Accounts payable and double-entry accounting.
+//
+// Invoice.status remains the document lifecycle. Settlement is tracked separately
+// so issuing, emailing and paying an invoice never conflate document and cash state.
+// Account balances are always derived from journal_lines; no mutable balance column
+// exists. Migration SQL adds balanced-entry, currency and append-only triggers.
+// ---------------------------------------------------------------------------
+
+model Account {
+  id           Int           @id @default(autoincrement())
+  code         String
+  name         String
+  type         String
+  currency     String
+  createdAt    DateTime      @default(now()) @map("created_at")
+  journalLines JournalLine[]
+
+  @@unique([code, currency])
+  @@index([currency])
+  @@map("accounts")
+}
+
+model Payment {
+  id             Int             @id @default(autoincrement())
+  invoiceId      Int             @map("invoice_id")
+  amount         Decimal         @db.Decimal(14, 2)
+  currency       String
+  method         String
+  status         String          @default("pending")
+  amountRefunded Decimal         @default(0) @map("amount_refunded") @db.Decimal(14, 2)
+  reference      String?
+  idempotencyKey String          @unique @map("idempotency_key")
+  failureCode    String?         @map("failure_code")
+  failureMessage String?         @map("failure_message")
+  paidAt         DateTime?       @map("paid_at")
+  createdBy      Int?            @map("created_by")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+  invoice        Invoice         @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  refunds        PaymentRefund[]
+  journalEntries JournalEntry[]
+
+  @@index([invoiceId, createdAt])
+  @@index([status])
+  @@map("payments")
+}
+
+model JournalEntry {
+  id           Int             @id @default(autoincrement())
+  sourceType   String          @map("source_type")
+  sourceKey    String          @unique @map("source_key")
+  invoiceId    Int?            @map("invoice_id")
+  paymentId    Int?            @map("payment_id")
+  reversalOfId Int?            @map("reversal_of_id")
+  currency     String
+  memo         String
+  postedAt     DateTime        @map("posted_at")
+  createdAt    DateTime        @default(now()) @map("created_at")
+  invoice      Invoice?        @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  payment      Payment?        @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  reversalOf   JournalEntry?   @relation("JournalReversal", fields: [reversalOfId], references: [id], onDelete: Restrict)
+  reversals    JournalEntry[]  @relation("JournalReversal")
+  refunds      PaymentRefund[]
+  lines        JournalLine[]
+
+  @@index([invoiceId, postedAt])
+  @@index([paymentId])
+  @@index([sourceType])
+  @@index([currency, postedAt])
+  @@map("journal_entries")
+}
+
+model JournalLine {
+  id             Int          @id @default(autoincrement())
+  journalEntryId Int          @map("journal_entry_id")
+  accountId      Int          @map("account_id")
+  debit          Decimal      @default(0) @db.Decimal(14, 2)
+  credit         Decimal      @default(0) @db.Decimal(14, 2)
+  currency       String
+  description    String?
+  journalEntry   JournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Restrict)
+  account        Account      @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([journalEntryId])
+  @@index([accountId, journalEntryId])
+  @@map("journal_lines")
+}
+
+model PaymentRefund {
+  id             Int           @id @default(autoincrement())
+  paymentId      Int           @map("payment_id")
+  invoiceId      Int           @map("invoice_id")
+  journalEntryId Int?          @unique @map("journal_entry_id")
+  amount         Decimal       @db.Decimal(14, 2)
+  currency       String
+  status         String        @default("pending")
+  reason         String?
+  idempotencyKey String        @unique @map("idempotency_key")
+  failureCode    String?       @map("failure_code")
+  failureMessage String?       @map("failure_message")
+  createdBy      Int?          @map("created_by")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+  payment        Payment       @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  invoice        Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  journalEntry   JournalEntry? @relation(fields: [journalEntryId], references: [id], onDelete: Restrict)
+
+  @@index([paymentId, createdAt])
+  @@index([invoiceId])
+  @@map("payment_refunds")
 }
 
 model RateLimit {

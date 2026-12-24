@@ -20,6 +20,7 @@
  * unless NOTIFY_E2E_ALLOW_REMOTE=1 is set explicitly.
  */
 import { PrismaClient } from "@prisma/client";
+import { resetDisposableDatabase } from "./lib/disposableDb.mjs";
 
 const BASE = process.env.APP_URL || "http://localhost:4000";
 const PREFIX = "E2E Notify W4";
@@ -584,6 +585,13 @@ async function main() {
 
 async function cleanup() {
   section("Cleanup");
+  if (process.env.VB_E2E_RESET_CLEANUP !== "0") {
+    await resetDisposableDatabase(prisma);
+    console.log("  reset the guarded disposable schema and restored the demo seed");
+    return;
+  }
+  // When nested inside Week 4, the parent still needs these rows for its own
+  // assertions and performs the single guarded reset after all checks finish.
   const entityFilters = [
     ["rfq", created.rfqId],
     ["approval", created.approvalId],
@@ -597,25 +605,7 @@ async function cleanup() {
     .map(([entityType, id]) => ({ entityType, entityId: String(id) }));
   if (entityFilters.length > 0) {
     const removed = await prisma.notification.deleteMany({ where: { OR: entityFilters } });
-    console.log(`  removed ${removed.count} notification row(s)`);
-  }
-  if (created.invoiceId) {
-    await prisma.invoice.deleteMany({ where: { id: created.invoiceId } });
-  }
-  if (created.purchaseOrderId) {
-    await prisma.purchaseOrder.deleteMany({ where: { id: created.purchaseOrderId } });
-  }
-  if (created.approvalId) {
-    await prisma.approvalRequest.deleteMany({ where: { id: created.approvalId } });
-  }
-  if (created.rejectionApprovalId) {
-    await prisma.approvalRequest.deleteMany({ where: { id: created.rejectionApprovalId } });
-  }
-  for (const rfqId of [created.rfqId, created.rejectionRfqId, created.cancelledRfqId]) {
-    if (!rfqId) continue;
-    await prisma.rfq.delete({ where: { id: rfqId } }).catch((error) => {
-      console.error(`  RFQ cleanup failed for ${rfqId}: ${error.message}`);
-    });
+    console.log(`  removed ${removed.count} nested notification row(s); parent cleanup retains ledger history`);
   }
 }
 

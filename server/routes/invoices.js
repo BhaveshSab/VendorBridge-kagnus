@@ -7,6 +7,7 @@ import { ApiError, currentVendorFor, parse, requireAuth, requireRole } from "../
 import { invalidateCache } from "../cache.js";
 import { nextSequence, now, prisma } from "../db.js";
 import { invoiceEmailProvider, sendInvoiceEmail } from "../email.js";
+import { postInvoiceIssuedEntry } from "../ledger.js";
 import { renderInvoicePdf } from "../pdf.js";
 import { invoiceOut } from "../serializers.js";
 import {
@@ -302,6 +303,10 @@ router.post("/", requireRole(...GENERATE_ROLES), async (req, res) => {
           },
           include: invoiceInclude,
         });
+
+        // Post in the same transaction as the invoice. PaymentIntent creation and
+        // browser confirmation never call this function; only issuance does.
+        await postInvoiceIssuedEntry(tx, invoice);
 
         await recordAudit(
           req,

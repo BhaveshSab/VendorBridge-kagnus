@@ -1,16 +1,14 @@
 import { Router } from "express";
 import { z } from "zod";
-import { auditCatalog, auditOut, STAFF_ROLES } from "../audit.js";
-import { ApiError, parse, requireAuth, requireRole } from "../auth.js";
+import { actionLabel, auditCatalog, auditOut, STAFF_ROLES } from "../audit.js";
+import { ApiError, currentVendorFor, parse, requireAuth, requireRole } from "../auth.js";
 import { prisma } from "../db.js";
 import { resolveRange } from "../services/reports.js";
 
 const router = Router();
 
-// The audit trail records internal review decisions, IP addresses and vendor
-// pricing, so it is staff-only for every role except vendors.
-router.use(requireAuth, requireRole(...STAFF_ROLES));
-
+// The internal audit trail records review decisions, IP addresses and vendor
+// pricing. It is mounted below the sanitized vendor-specific "/my" route.
 const querySchema = z.object({
   q: z.string().trim().max(120).optional(),
   action: z.string().trim().max(80).optional(),
@@ -47,6 +45,63 @@ function buildFilters(query) {
 
   return where;
 }
+
+router.get("/my", requireAuth, requireRole("vendor"), async (req, res) => {
+  const vendor = await currentVendorFor(req.user);
+  if (!vendor) throw new ApiError(403, "Your account is not linked to a vendor record.", { code: "vendor_profile_missing" });
+  const query = parse(
+    z.object({
+      page: z.coerce.number().int().min(1).max(10_000).default(1),
+      pageSize: z.coerce.number().int().min(1).max(100).default(25),
+    }),
+    req.query,
+  );
+  const [rfqs, quotations, orders, invoices, approvals, payments] = await Promise.all([
+    prisma.rfq.findMany({ where: { OR: [{ assignments: { some: { vendorId: vendor.id } } }, { quotations: { some: { vendorId: vendor.id } } }] }, select: { id: true }, take: 5000 }),
+    prisma.quotation.findMany({ where: { vendorId: vendor.id }, select: { id: true }, take: 5000 }),
+    prisma.purchaseOrder.findMany({ where: { vendorId: vendor.id }, select: { id: true }, take: 5000 }),
+    prisma.invoice.findMany({ where: { vendorId: vendor.id }, select: { id: true }, take: 5000 }),
+    prisma.approvalRequest.findMany({ where: { quotation: { vendorId: vendor.id } }, select: { id: true }, take: 5000 }),
+    prisma.payment.findMany({ where: { invoice: { vendorId: vendor.id } }, select: { id: true }, take: 5000 }),
+  ]);
+  const entities = [
+    ["vendor", [vendor.id]],
+    ["rfq", rfqs.map((row) => row.id)],
+    ["quotation", quotations.map((row) => row.id)],
+    ["purchase_order", orders.map((row) => row.id)],
+    ["invoice", invoices.map((row) => row.id)],
+    ["approval", approvals.map((row) => row.id)],
+    ["payment", payments.map((row) => row.id)],
+  ].flatMap(([entityType, ids]) => ids.map((id) => ({ entityType, entityId: String(id) })));
+  const where = { OR: [{ actorId: req.user.id }, ...entities] };
+  const [rows, total] = await Promise.all([
+    prisma.auditLog.findMany({
+      where,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      skip: (query.page - 1) * query.pageSize,
+      take: query.pageSize,
+    }),
+    prisma.auditLog.count({ where }),
+  ]);
+  res.json({
+    items: rows.map((row) => ({
+      id: row.id,
+      action: row.action,
+      actionLabel: actionLabel(row.action),
+      entityType: row.entityType,
+      entityId: row.entityId,
+      summary: row.summary,
+      actor: { name: row.actorName, role: row.actorRole },
+      createdAt: row.createdAt.toISOString(),
+    })),
+    total,
+    page: query.page,
+    pageSize: query.pageSize,
+  });
+});
+
+// Internal audit data remains staff-only; vendors use the sanitized feed above.
+router.use(requireAuth, requireRole(...STAFF_ROLES));
 
 router.get("/", async (req, res) => {
   const query = parse(querySchema, req.query);

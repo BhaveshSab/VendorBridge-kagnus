@@ -1,3 +1,5 @@
+import { moneyOut, roundMoney, toDecimal } from "./money.js";
+
 export function roleLabel(role) {
   return (
     {
@@ -242,6 +244,12 @@ export function invoiceSummaryOut(invoice) {
     issueDate: DATE_ONLY(invoice.issueDate),
     dueDate: DATE_ONLY(invoice.dueDate),
     emailStatus: invoice.emailStatus,
+    settlementStatus: invoice.settlementStatus || "unpaid",
+    amountSettled: moneyOut(invoice.amountSettled || 0),
+    amountRefunded: moneyOut(invoice.amountRefunded || 0),
+    amountOutstanding: moneyOut(
+      roundMoney(toDecimal(invoice.total).minus(toDecimal(invoice.amountSettled || 0)).plus(toDecimal(invoice.amountRefunded || 0))),
+    ),
   };
 }
 
@@ -309,6 +317,12 @@ export function invoiceOut(invoice, { revealInternal = true, includeTimeline = t
     taxAmount: invoice.taxAmount.toFixed(2),
     shippingAmount: invoice.shippingAmount.toFixed(2),
     total: invoice.total.toFixed(2),
+    settlementStatus: invoice.settlementStatus || "unpaid",
+    amountSettled: moneyOut(invoice.amountSettled || 0),
+    amountRefunded: moneyOut(invoice.amountRefunded || 0),
+    amountOutstanding: moneyOut(
+      roundMoney(toDecimal(invoice.total).minus(toDecimal(invoice.amountSettled || 0)).plus(toDecimal(invoice.amountRefunded || 0))),
+    ),
     issueDate: DATE_ONLY(invoice.issueDate),
     dueDate: DATE_ONLY(invoice.dueDate),
     createdAt: ISO(invoice.createdAt),

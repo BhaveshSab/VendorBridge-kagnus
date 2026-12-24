@@ -8,6 +8,8 @@ import approvalRoutes from "./routes/approvals.js";
 import authRoutes from "./routes/auth.js";
 import dashboardRoutes from "./routes/dashboard.js";
 import invoiceRoutes from "./routes/invoices.js";
+import ledgerRoutes from "./routes/ledger.js";
+import { invoicePaymentsRouter, paymentRouter } from "./routes/payments.js";
 import notificationRoutes from "./routes/notifications.js";
 import purchaseOrderRoutes from "./routes/purchaseOrders.js";
 import reportRoutes from "./routes/reports.js";
@@ -82,6 +84,7 @@ app.get("/api/health", async (_req, res) => {
     await Promise.all([
       prisma.user.findFirst({ select: { id: true } }),
       prisma.vendor.findFirst({ select: { id: true } }),
+      prisma.account.findFirst({ select: { id: true } }),
     ]);
     res.json({
       ok: true,
@@ -106,6 +109,9 @@ app.use("/api/vendors", vendorRoutes);
 app.use("/api/rfqs", rfqRoutes);
 app.use("/api/approvals", approvalRoutes);
 app.use("/api/purchase-orders", purchaseOrderRoutes);
+app.use("/api/invoices/:id/payments", invoicePaymentsRouter);
+app.use("/api/payments", paymentRouter);
+app.use("/api/ledger", ledgerRoutes);
 app.use("/api/invoices", invoiceRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/dashboard", dashboardRoutes);

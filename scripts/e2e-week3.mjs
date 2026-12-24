@@ -21,6 +21,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import puppeteer from "puppeteer-core";
 import { PrismaClient } from "@prisma/client";
+import { resetDisposableDatabase } from "./lib/disposableDb.mjs";
 
 const BASE = process.env.APP_URL || "http://localhost:4100";
 const BROWSER_PATH =
@@ -738,29 +739,16 @@ async function main() {
 // ---------------------------------------------------------------------------
 async function cleanup() {
   section("15. Cleanup");
-  let deleted = 0;
-  for (const rfqId of createdRfqIds) {
-    try {
-      const invoices = await prisma.invoice.findMany({ where: { rfqId }, select: { id: true } });
-      if (invoices.length > 0) {
-        await prisma.invoice.deleteMany({ where: { id: { in: invoices.map((row) => row.id) } } });
-      }
-      const orders = await prisma.purchaseOrder.findMany({ where: { rfqId }, select: { id: true } });
-      if (orders.length > 0) {
-        await prisma.purchaseOrder.deleteMany({ where: { id: { in: orders.map((row) => row.id) } } });
-      }
-      await prisma.approvalRequest.deleteMany({ where: { rfqId } });
-      // Bids are append-only: the database rejects deleting quotations while
-      // their vendor and RFQ still exist, so they are removed with the RFQ
-      // itself (ON DELETE CASCADE) — the one sanctioned disappearance path.
-      await prisma.rfq.delete({ where: { id: rfqId } });
-      deleted += 1;
-    } catch (error) {
-      console.error(`  cleanup failed for RFQ ${rfqId}: ${error.message}`);
-    }
-  }
+  // Invoice issue journals are intentionally append-only and restrict invoice
+  // deletion. Reset only this harness's guarded disposable schema, then restore
+  // migrations and the demo seed so the next run starts from the same baseline.
+  await resetDisposableDatabase(prisma);
   const remaining = await prisma.rfq.count({ where: { id: { in: createdRfqIds } } });
-  check(`deleted ${deleted}/${createdRfqIds.length} test RFQs`, remaining === 0, `remaining=${remaining}`);
+  check(
+    `reset disposable data and removed ${createdRfqIds.length}/${createdRfqIds.length} test RFQ chains`,
+    remaining === 0,
+    `remaining=${remaining}`,
+  );
 }
 
 async function run() {

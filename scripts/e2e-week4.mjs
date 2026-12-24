@@ -28,6 +28,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import puppeteer from "puppeteer-core";
 import { PrismaClient } from "@prisma/client";
+import { resetDisposableDatabase } from "./lib/disposableDb.mjs";
 
 const BASE = process.env.APP_URL || "http://localhost:4000";
 const BROWSER_PATH =
@@ -69,10 +70,6 @@ function record(id, name, outcome, evidence) {
 function check(id, name, condition, evidence = "") {
   record(id, name, condition ? "PASS" : "FAIL", evidence);
   return Boolean(condition);
-}
-
-function notImplemented(id, name, evidence) {
-  record(id, name, "FAIL — NOT IMPLEMENTED", evidence);
 }
 
 function section(title) {
@@ -341,7 +338,7 @@ async function main() {
   // asserts every recipient and scope rule, then removes what it created.
   const notificationRun = spawnSync(process.execPath, ["scripts/e2e-week4-notifications.mjs"], {
     encoding: "utf8",
-    env: { ...process.env, APP_URL: BASE },
+    env: { ...process.env, APP_URL: BASE, VB_E2E_RESET_CLEANUP: "0" },
   });
   const notificationOutput = `${notificationRun.stdout ?? ""}${notificationRun.stderr ?? ""}`;
   const notificationTotals = [...notificationOutput.matchAll(/(\d+) passed, (\d+) failed/g)].pop();
@@ -541,10 +538,20 @@ async function main() {
   const secretHit = /eyJ[A-Za-z0-9_-]{10,}\.|RESEND_API_KEY|DATABASE_URL|postgres(ql)?:\/\/|passwordHash/i.test(serialized);
   check("A-18", "Audit payloads contain no secrets or token material", !secretHit, secretHit ? "pattern matched" : "100 rows scanned");
 
-  notImplemented(
+  const vendorActivity = await vendor("GET", "/activity/my");
+  const otherVendorActivity = await zenith("GET", "/activity/my");
+  check(
     "A-19",
-    "Vendors receive a vendor-scoped audit trail",
-    "By design vendors get 403 on /api/activity (stricter than scoping); no vendor-specific trail endpoint exists.",
+    "Vendors receive a scoped, sanitized activity trail while internal audit stays staff-only",
+    vendorActivity.status === 200 &&
+      otherVendorActivity.status === 200 &&
+      Array.isArray(vendorActivity.body?.items) &&
+      vendorActivity.body.items.every((row) =>
+        row.action && row.entityType && row.summary && row.actor?.name &&
+        !Object.hasOwn(row, "metadata") && !Object.hasOwn(row, "ipAddress") &&
+        !Object.hasOwn(row, "userAgent") && !Object.hasOwn(row.actor, "email"),
+      ) && (await vendor("GET", "/activity")).status === 403,
+    `status=${vendorActivity.status}, rows=${vendorActivity.body?.items?.length ?? 0}`,
   );
 
   // ------------------------------------------------------------------ reports
@@ -559,10 +566,18 @@ async function main() {
     "Overview exposes range, currency buckets, totals and trend",
     ["range", "currency", "currencies", "totals", "spendByMonth", "spendByCategory", "topVendors"].every((key) => key in (overview.body ?? {})),
   );
-  notImplemented(
+  const reportContract = await procurement("GET", `/reports?from=${range.from}&to=${range.to}`);
+  check(
     "R-5",
-    "Documented `/api/reports` contract with tiles, fulfilmentRate and definitions map",
-    "The implemented contract is `/api/reports/overview`; it has no `tiles`, `fulfilmentRate`, `definitions`, `totalSpend` or `activeVendors` inside `tiles` (activeVendors is in `totals`).",
+    "Documented `/api/reports` contract adds tiles, fulfilmentRate and definitions compatibly",
+    reportContract.status === 200 &&
+      typeof reportContract.body?.tiles?.totalSpend === "string" &&
+      Number.isInteger(reportContract.body?.tiles?.activeVendors) &&
+      (reportContract.body?.fulfilmentRate === null || Number.isFinite(reportContract.body?.fulfilmentRate)) &&
+      typeof reportContract.body?.definitions?.totalSpend === "string" &&
+      typeof reportContract.body?.definitions?.currency === "string" &&
+      reportContract.body?.totals?.purchaseOrderValue === reportContract.body?.tiles?.totalSpend,
+    `status=${reportContract.status}`,
   );
 
   const orders = await prisma.purchaseOrder.findMany({
@@ -1075,41 +1090,16 @@ async function main() {
 // ---------------------------------------------------------------------------
 async function cleanup() {
   section("7. Cleanup");
-  if (renamedVendor) {
-    const row = await prisma.vendor.findUnique({ where: { id: renamedVendor.id } });
-    if (row) {
-      await prisma.vendor.update({ where: { id: renamedVendor.id }, data: { name: renamedVendor.name } }).catch(() => {});
-      console.log(`  restored vendor name for #${renamedVendor.id}`);
-    }
-  }
-  let deleted = 0;
-  for (const rfqId of createdRfqIds) {
-    try {
-      const invoices = await prisma.invoice.findMany({ where: { rfqId }, select: { id: true } });
-      const orders = await prisma.purchaseOrder.findMany({ where: { rfqId }, select: { id: true } });
-      const approvals = await prisma.approvalRequest.findMany({ where: { rfqId }, select: { id: true } });
-      // Notifications reference entities by string, not a foreign key, so the
-      // chain's rows are removed explicitly before the documents disappear.
-      await prisma.notification.deleteMany({
-        where: {
-          OR: [
-            { entityType: "rfq", entityId: String(rfqId) },
-            ...invoices.map((row) => ({ entityType: "invoice", entityId: String(row.id) })),
-            ...orders.map((row) => ({ entityType: "purchase_order", entityId: String(row.id) })),
-            ...approvals.map((row) => ({ entityType: "approval", entityId: String(row.id) })),
-          ],
-        },
-      });
-      if (invoices.length > 0) await prisma.invoice.deleteMany({ where: { id: { in: invoices.map((row) => row.id) } } });
-      if (orders.length > 0) await prisma.purchaseOrder.deleteMany({ where: { id: { in: orders.map((row) => row.id) } } });
-      await prisma.approvalRequest.deleteMany({ where: { rfqId } });
-      await prisma.rfq.delete({ where: { id: rfqId } });
-      deleted += 1;
-    } catch (error) {
-      console.error(`  cleanup failed for RFQ ${rfqId}: ${error.message}`);
-    }
-  }
-  check("C-1", `Removed ${deleted}/${createdRfqIds.length} QA RFQ chain(s)`, deleted === createdRfqIds.length);
+  // Journal and audit history is append-only. The parent harness owns this
+  // guarded disposable schema, so reset/reseed once after all nested checks.
+  await resetDisposableDatabase(prisma);
+  const remaining = await prisma.rfq.count({ where: { id: { in: createdRfqIds } } });
+  check(
+    "C-1",
+    `Reset disposable data and removed ${createdRfqIds.length}/${createdRfqIds.length} QA RFQ chain(s)`,
+    remaining === 0,
+    `remaining=${remaining}`,
+  );
 }
 
 function verdictFor(ids) {
@@ -1163,8 +1153,6 @@ async function writeReport(startedAt) {
     ],
     limitations: [
       "Notification event coverage is delegated to scripts/e2e-week4-notifications.mjs, which is executed here as a nested harness; its 49 checks pass and clean up their own RFQ, rejection and cancellation chains.",
-      "The implemented reports contract is `/api/reports/overview`, `/api/reports/vendors` and `/api/reports/export`; the reviewed prompt expects `/api/reports` with `tiles`, `fulfilmentRate` and a `definitions` map, which are absent (R-5).",
-      "Vendors are refused the audit trail entirely (403) rather than receiving a scoped subset (A-19).",
       "No process restart was performed in this run; persistence was verified by re-reading through a fresh session and by recomputing from PostgreSQL (R-23).",
       "This harness runs against a disposable local cluster. The deployed application at https://vendor-bridge-kagnus.vercel.app is verified separately in docs/WEEK4_COMPLETION_REPORT.md §8.1.",
       "The reviewed prompt names a 190-check baseline; this repository's suite currently has 227 checks (227/227 green at both the opening and closing runs).",

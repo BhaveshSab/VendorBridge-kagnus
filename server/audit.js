@@ -38,6 +38,13 @@ const ACTIONS = {
   "invoice.email_sent": { label: "Invoice emailed", category: "invoice" },
   "invoice.email_failed": { label: "Invoice email failed", category: "invoice" },
   "invoice.email_not_configured": { label: "Invoice email not configured", category: "invoice" },
+  "payment.recorded": { label: "Payment recorded", category: "payment" },
+  "payment.refunded": { label: "Payment refunded", category: "payment" },
+  "payment.stripe_intent_created": { label: "Stripe payment intent created", category: "payment" },
+  "payment.stripe_succeeded": { label: "Stripe payment verified", category: "payment" },
+  "payment.stripe_failed": { label: "Stripe payment failed", category: "payment" },
+  "payment.stripe_refunded": { label: "Stripe refund verified", category: "payment" },
+  "ledger.reconciled": { label: "Stripe reconciliation completed", category: "ledger" },
 };
 
 export const ENTITY_TYPES = [
@@ -48,6 +55,8 @@ export const ENTITY_TYPES = [
   "approval",
   "purchase_order",
   "invoice",
+  "payment",
+  "ledger",
 ];
 
 export const STAFF_ROLES = ["admin", "procurement", "manager"];
