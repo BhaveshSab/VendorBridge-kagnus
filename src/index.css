@@ -404,6 +404,40 @@
     border-color: #fecdd3;
   }
 
+  /* Payments, refunds and ledger states */
+  .badge-succeeded,
+  .badge-refunded,
+  .badge-balanced,
+  .badge-reconciled,
+  .badge-open-items-agree,
+  .badge-enabled {
+    background: #ecfdf5;
+    color: #047857;
+    border-color: #a7f3d0;
+  }
+
+  .badge-partially-refunded,
+  .badge-partially-paid,
+  .badge-processing,
+  .badge-review,
+  .badge-variance-found {
+    background: #fffbeb;
+    color: #b45309;
+    border-color: #fde68a;
+  }
+
+  .badge-unpaid,
+  .badge-refund,
+  .badge-stripe-settlement,
+  .badge-invoice-issued,
+  .badge-bank-settlement,
+  .badge-out-of-balance,
+  .badge-disabled {
+    background: #eff6ff;
+    color: #1d4ed8;
+    border-color: #bfdbfe;
+  }
+
   /* Table */
   .table-container {
     width: 100%;

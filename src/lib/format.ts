@@ -92,6 +92,12 @@ export function initials(name: string | null | undefined) {
     .join("");
 }
 
+/** Turn a snake_case state into a short title for badges and labels. */
+export function statusLabel(value: string | null | undefined) {
+  const text = String(value || "").replaceAll("_", " ").trim();
+  return text ? text[0].toUpperCase() + text.slice(1) : "—";
+}
+
 export function statusClass(status: string | null | undefined) {
   const key = String(status || "")
     .toLowerCase()
