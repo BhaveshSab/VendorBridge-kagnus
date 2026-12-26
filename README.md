@@ -18,6 +18,20 @@ configuration, automated and real-provider verification evidence, and the reprod
 
 ---
 
+## Demo video
+
+<div align="center">
+
+[![Watch the VendorBridge demo](docs/demo-poster.jpg)](VendorBridge-Product-Demo.mp4)
+
+**▶ [Watch the full VendorBridge walkthrough (3 min 45 s)](VendorBridge-Product-Demo.mp4)**
+
+Sign-in, vendor management, the RFQ → quotation → comparison → approval → purchase order → invoice flow with server-rendered PDFs, the payments & ledger chapter (double-entry AP ledger, buyer Stripe test-mode hosted Checkout, refunds and reconciliation), reports and insights, and profile and security. Music-only, no voiceover. Click the preview or the link to play.
+
+</div>
+
+---
+
 ## 1. Tech stack
 
 | Layer | Choice |
